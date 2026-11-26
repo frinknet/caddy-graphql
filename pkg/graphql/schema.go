@@ -1,0 +1,1477 @@
+package graphql
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/graphql-go/graphql"
+	"github.com/graphql-go/graphql/language/ast"
+)
+
+// BatchResult is the outcome of one write, backend-agnostic. A backend adapts
+// its own result type to this so the engine depends on no database driver.
+type BatchResult struct {
+	Rows     []map[string]any
+	HasRows  bool
+	Affected int64
+}
+
+// Runtime is the slice of a database the GraphQL engine needs. A backend adapts
+// its cluster to this, so the engine never opens a connection and depends on no
+// driver.
+type Runtime interface {
+	Query(ctx context.Context, sqlText string, args []any) ([]map[string]any, error)
+	Write(ctx context.Context, schema, sqlText string, args []any, returnsRows bool) (*BatchResult, error)
+	GenFor(schema string) uint64
+}
+
+// Backend is one borrowed database: the dialect its SQL is written in and the
+// runtime statements run through. A single graphql endpoint can merge several
+// backends (sqlite + pgsql + mysql); each table remembers the backend it came
+// from, so a query routes to the right engine and dialect.
+type Backend interface {
+	Dialect() Dialect
+	Runtime() Runtime
+}
+
+// RemoteSource is a stitched remote GraphQL schema: its root query fields are
+// merged into the local schema and resolved by forwarding to the upstream.
+type RemoteSource struct {
+	Name   string
+	URL    string
+	Client *http.Client
+	Fields []string
+}
+
+// backend bundles a dialect and a runtime into a Backend.
+type backend struct {
+	d Dialect
+	r Runtime
+}
+
+func (b backend) Dialect() Dialect { return b.d }
+func (b backend) Runtime() Runtime { return b.r }
+
+// pollInterval is how often a subscription looks for a new generation. The
+// cluster bumps a counter on every commit, so this is a cheap read of an
+// atomic, not a query.
+const pollInterval = 200 * time.Millisecond
+
+// claimsKey carries the request's claims through the context.
+type claimsKeyType struct{}
+
+var claimsKey = claimsKeyType{}
+
+func timeAfter(d time.Duration) <-chan time.Time { return time.After(d) }
+
+// Expose is one `expose` block: the table and the roles that may read and
+// write it. A role in neither list sees nothing.
+type Expose struct {
+	Table string
+	Reads []string
+	// Writes is nil unless the block names `writes`: a bare expose is
+	// read-only, and `writes` with no roles is writes for every role.
+	Writes    []string
+	HasWrites bool
+}
+
+// Engine builds one GraphQL schema per role and runs the statements behind it.
+type Engine struct {
+	Runtime  Runtime
+	Dialect  Dialect
+	Tables   map[string]*Table
+	Policies map[string]*TablePolicy
+	Exposes  []Expose
+	Remotes  []RemoteSource
+
+	mu      sync.Mutex
+	schemas map[string]graphql.Schema
+
+	// Per-build caches so a table's Where/Order input type is one instance
+	// within a role's schema (graphql-go requires unique type names).
+	whereCache map[string]*graphql.InputObject
+	orderCache map[string]*graphql.InputObject
+	setCache   map[string]*graphql.InputObject
+	aggCache   map[string]*graphql.Object
+	enumCache  map[string]*graphql.Enum
+}
+
+func (e *Engine) dialect() Dialect {
+	if e.Dialect == nil {
+		return SQLite
+	}
+	return e.Dialect
+}
+
+// defaultBackend is the engine-wide backend used when a table has none of its
+// own (single-backend setups and tests).
+func (e *Engine) defaultBackend() Backend {
+	return backend{d: e.dialect(), r: e.Runtime}
+}
+
+// backendFor returns the backend a table's statements run through.
+func (e *Engine) backendFor(t *Table) Backend {
+	if t != nil && t.Backend != nil {
+		return t.Backend
+	}
+	return e.defaultBackend()
+}
+
+// sameBackend reports whether two tables live on the same backend, so a
+// relationship between them can be compiled into one statement.
+func (e *Engine) sameBackend(a, b *Table) bool {
+	return e.backendKey(a) == e.backendKey(b)
+}
+
+func (e *Engine) backendKey(t *Table) string {
+	if t != nil {
+		return t.BackendKey
+	}
+	return ""
+}
+
+// Schema returns the schema for a role, building it on first use.
+func (e *Engine) Schema(role string) (graphql.Schema, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if s, ok := e.schemas[role]; ok {
+		return s, nil
+	}
+	s, err := e.build(role)
+	if err != nil {
+		return graphql.Schema{}, err
+	}
+	if e.schemas == nil {
+		e.schemas = map[string]graphql.Schema{}
+	}
+	e.schemas[role] = s
+	return s, nil
+}
+
+// policyOrFull treats a missing policy file as full access, so a table with no
+// file is not silently invisible.
+func policyOrFull(p *TablePolicy) *TablePolicy {
+	if p == nil {
+		return &TablePolicy{}
+	}
+	return p
+}
+
+// Known reports whether a role is named by any expose block.
+func (e *Engine) Known(role string) bool {
+	for _, x := range e.Exposes {
+		// An empty reads list is every role; an empty writes list is every
+		// role only when the block actually names `writes`.
+		if len(x.Reads) == 0 || (x.HasWrites && len(x.Writes) == 0) {
+			return true
+		}
+		for _, r := range x.Reads {
+			if r == role {
+				return true
+			}
+		}
+		for _, r := range x.Writes {
+			if r == role {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// canRead reports whether a role may read a table.
+func (e *Engine) canRead(role, table string) bool {
+	for _, x := range e.Exposes {
+		if !strings.EqualFold(x.Table, table) {
+			continue
+		}
+		// No roles listed means every role.
+		if len(x.Reads) == 0 {
+			return true
+		}
+		for _, r := range x.Reads {
+			if r == role {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// canWrite reports whether a role may write a table.
+func (e *Engine) canWrite(role, table string) bool {
+	for _, x := range e.Exposes {
+		if !strings.EqualFold(x.Table, table) || !x.HasWrites {
+			continue
+		}
+		// No roles listed means every role.
+		if len(x.Writes) == 0 {
+			return true
+		}
+		for _, r := range x.Writes {
+			if r == role {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (e *Engine) build(role string) (graphql.Schema, error) {
+	e.whereCache = map[string]*graphql.InputObject{}
+	e.orderCache = map[string]*graphql.InputObject{}
+	e.setCache = map[string]*graphql.InputObject{}
+	e.aggCache = map[string]*graphql.Object{}
+	e.enumCache = map[string]*graphql.Enum{}
+	queryFields := graphql.Fields{}
+	subFields := graphql.Fields{}
+	mutFields := graphql.Fields{}
+	objects := map[string]*graphql.Object{}
+
+	for _, x := range e.Exposes {
+		t, ok := e.Tables[strings.ToLower(x.Table)]
+		if !ok {
+			return graphql.Schema{}, fmt.Errorf("graphql: exposed table %q is not in the database", x.Table)
+		}
+		pol := e.Policies[strings.ToLower(x.Table)]
+		read := e.canRead(role, x.Table)
+		write := e.canWrite(role, x.Table) && !t.View
+
+		obj := e.buildObject(t, pol, role, objects)
+		if obj == nil {
+			continue
+		}
+		name := fieldName(t)
+		if read {
+			args := listArgs(e.orderInput(t, policyOrFull(pol).role(role)))
+			args["where"] = &graphql.ArgumentConfig{Type: e.whereInput(t, policyOrFull(pol).role(role))}
+			queryFields[name] = &graphql.Field{
+				Type:    graphql.NewList(obj),
+				Args:    args,
+				Resolve: e.selectResolver(t, pol, role),
+			}
+			subFields[name] = &graphql.Field{
+				Type:      graphql.NewList(obj),
+				Args:      queryFields[name].Args,
+				Resolve:   e.selectResolver(t, pol, role),
+				Subscribe: e.subscribeResolver(t, pol, role),
+			}
+			queryFields[name+"_aggregate"] = &graphql.Field{
+				Type:    e.aggregateType(t, policyOrFull(pol).role(role)),
+				Args:    graphql.FieldConfigArgument{"where": &graphql.ArgumentConfig{Type: e.whereInput(t, policyOrFull(pol).role(role))}},
+				Resolve: e.aggregateResolver(t, role),
+			}
+			subFields[name+"_stream"] = &graphql.Field{
+				Type: graphql.NewList(obj),
+				Args: graphql.FieldConfigArgument{
+					"cursor":     &graphql.ArgumentConfig{Type: graphql.String},
+					"batch_size": &graphql.ArgumentConfig{Type: graphql.Int},
+					"where":      &graphql.ArgumentConfig{Type: e.whereInput(t, policyOrFull(pol).role(role))},
+				},
+				Resolve:   e.selectResolver(t, pol, role),
+				Subscribe: e.streamResolver(t, pol, role),
+			}
+		}
+		if write {
+			e.addMutations(mutFields, t, pol, role, obj)
+		}
+	}
+	// Stitched remote schemas: each remote's root fields join the query root,
+	// namespaced by the remote name, and resolve by forwarding upstream.
+	for _, r := range e.Remotes {
+		for _, f := range r.Fields {
+			queryFields[r.Name+"_"+f] = &graphql.Field{
+				Type:    jsonScalar,
+				Resolve: e.remoteResolver(r, f),
+			}
+		}
+	}
+	if len(queryFields) == 0 {
+		// GraphQL requires a non-empty query root.
+		queryFields["_empty"] = &graphql.Field{Type: graphql.String}
+	}
+	cfg := graphql.SchemaConfig{
+		Query: graphql.NewObject(graphql.ObjectConfig{Name: "Query", Fields: queryFields}),
+	}
+	if len(mutFields) > 0 {
+		cfg.Mutation = graphql.NewObject(graphql.ObjectConfig{Name: "Mutation", Fields: mutFields})
+	}
+	if len(subFields) > 0 {
+		cfg.Subscription = graphql.NewObject(graphql.ObjectConfig{Name: "Subscription", Fields: subFields})
+	}
+	return graphql.NewSchema(cfg)
+}
+
+// buildObject builds the GraphQL object for a table: the columns the role may
+// select, the declared relationships, and the computed fields.
+func (e *Engine) buildObject(t *Table, pol *TablePolicy, role string, objects map[string]*graphql.Object) *graphql.Object {
+	typeName := typeName(t)
+	if obj, ok := objects[typeName]; ok {
+		return obj
+	}
+	rolePol := policyOrFull(pol).role(role)
+	obj := graphql.NewObject(graphql.ObjectConfig{
+		Name: typeName,
+		Fields: graphql.FieldsThunk(func() graphql.Fields {
+			fields := graphql.Fields{}
+			for _, c := range t.Columns {
+				if !rolePol.Allows(c.Name) {
+					continue
+				}
+				fields[c.Name] = &graphql.Field{Type: e.colType(pol, c)}
+			}
+			for _, f := range pol.fields() {
+				fields[f.Name] = &graphql.Field{Type: graphql.String}
+			}
+			for _, rel := range e.relations(t, pol) {
+				target, ok := e.Tables[strings.ToLower(rel.Table)]
+				if !ok {
+					continue
+				}
+				child := e.buildObject(target, e.Policies[strings.ToLower(rel.Table)], role, objects)
+				if child == nil {
+					continue
+				}
+				targetPol := policyOrFull(e.Policies[strings.ToLower(rel.Table)])
+				args := listArgs(e.orderInput(target, targetPol.role(role)))
+				args["where"] = &graphql.ArgumentConfig{Type: e.whereInput(target, targetPol.role(role))}
+				if rel.Many {
+					fields[rel.Name] = &graphql.Field{Type: graphql.NewList(child), Args: args}
+				} else {
+					fields[rel.Name] = &graphql.Field{Type: child, Args: args}
+				}
+			}
+			fields["__typename"] = &graphql.Field{Type: graphql.String}
+			return fields
+		}),
+	})
+	objects[typeName] = obj
+	return obj
+}
+
+// colType picks a column's GraphQL type: a declared enum, a declared custom
+// scalar, or the scalar inferred from the SQL type.
+func (e *Engine) colType(pol *TablePolicy, c Column) graphql.Output {
+	if pol != nil {
+		if vals, ok := pol.Enums[c.Name]; ok && len(vals) > 0 {
+			return e.enumType(c, vals)
+		}
+		if name, ok := pol.Scalars[c.Name]; ok && name != "" {
+			return jsonScalar
+		}
+	}
+	return scalar(c.Type)
+}
+
+func (e *Engine) enumType(c Column, vals []string) *graphql.Enum {
+	key := c.Name
+	if e.enumCache != nil {
+		if en, ok := e.enumCache[key]; ok {
+			return en
+		}
+	}
+	vc := graphql.EnumValueConfigMap{}
+	for _, v := range vals {
+		vc[v] = &graphql.EnumValueConfig{Value: v}
+	}
+	name := strings.ToUpper(c.Name[:1]) + c.Name[1:]
+	en := graphql.NewEnum(graphql.EnumConfig{Name: name + "Enum", Values: vc})
+	if e.enumCache != nil {
+		e.enumCache[key] = en
+	}
+	return en
+}
+
+// remoteResolver forwards one namespaced root field to the upstream remote and
+// returns its data as JSON.
+func (e *Engine) remoteResolver(r RemoteSource, field string) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		q := printRemoteField(p.Info, field)
+		payload, _ := json.Marshal(map[string]any{"query": q})
+		req, err := http.NewRequestWithContext(p.Context, http.MethodPost, r.URL, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		client := r.Client
+		if client == nil {
+			client = http.DefaultClient
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		var out struct {
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, err
+		}
+		return out.Data[field], nil
+	}
+}
+
+// relations lists the declared relationships plus the ones the foreign key
+// graph implies, without duplicating a declared pair.
+func (e *Engine) relations(t *Table, pol *TablePolicy) []Relation {
+	var out []Relation
+	if pol != nil {
+		out = append(out, pol.Relations...)
+	}
+	seen := map[string]bool{}
+	for _, r := range out {
+		seen[r.Name] = true
+	}
+	for _, fk := range t.ForeignKeys {
+		name := strings.ReplaceAll(t.Schema+"."+fk.RefTable, ".", "_")
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, Relation{
+			Name:    name,
+			Table:   t.Schema + "." + fk.RefTable,
+			Mapping: map[string]string{fk.Column: fk.RefColumn},
+		})
+	}
+	for _, other := range e.Tables {
+		for _, fk := range other.ForeignKeys {
+			if !strings.EqualFold(fk.RefTable, t.Name) || seen[other.Name] {
+				continue
+			}
+			seen[other.Name] = true
+			out = append(out, Relation{
+				Name:    other.Name,
+				Table:   other.Qualified(),
+				Mapping: map[string]string{fk.RefColumn: fk.Column},
+				Many:    true,
+			})
+		}
+	}
+	return out
+}
+
+func (e *Engine) addMutations(mutFields graphql.Fields, t *Table, pol *TablePolicy, role string, obj *graphql.Object) {
+	rp := policyOrFull(pol).role(role)
+	name := fieldName(t)
+	if rp.CanInsert() {
+		input := e.insertInput(t, rp)
+		conflict := graphql.FieldConfigArgument{
+			"object": &graphql.ArgumentConfig{Type: graphql.NewNonNull(input)},
+		}
+		onConflict := e.onConflictInput(t)
+		if onConflict != nil {
+			conflict["on_conflict"] = &graphql.ArgumentConfig{Type: onConflict}
+		}
+		mutFields["insert_"+name+"_one"] = &graphql.Field{
+			Type:    obj,
+			Args:    conflict,
+			Resolve: e.insertResolver(t, rp),
+		}
+		mutFields["insert_"+name+"_many"] = &graphql.Field{
+			Type: graphql.Int,
+			Args: graphql.FieldConfigArgument{
+				"objects": &graphql.ArgumentConfig{Type: graphql.NewNonNull(graphql.NewList(graphql.NewNonNull(input)))},
+			},
+			Resolve: e.insertManyResolver(t, rp),
+		}
+	}
+	if rp.CanUpdate() || rp.CanDelete() {
+		// One where input per table and role: two types with the same name are
+		// a schema error.
+		where := e.whereInput(t, rp)
+		pk, hasPK := t.PrimaryKey()
+		if rp.CanUpdate() {
+			mutFields["update_"+name] = &graphql.Field{
+				Type: graphql.Int,
+				Args: graphql.FieldConfigArgument{
+					"where": &graphql.ArgumentConfig{Type: graphql.NewNonNull(where)},
+					"_set":  &graphql.ArgumentConfig{Type: graphql.NewNonNull(e.setInput(t, rp))},
+				},
+				Resolve: e.updateResolver(t, rp),
+			}
+			if hasPK {
+				pkIn, _ := scalar(pkType(t, pk)).(graphql.Input)
+				mutFields["update_"+name+"_by_pk"] = &graphql.Field{
+					Type: graphql.Int,
+					Args: graphql.FieldConfigArgument{
+						pk:     &graphql.ArgumentConfig{Type: graphql.NewNonNull(pkIn)},
+						"_set": &graphql.ArgumentConfig{Type: graphql.NewNonNull(e.setInput(t, rp))},
+					},
+					Resolve: e.updateByPKResolver(t, rp, pk),
+				}
+			}
+		}
+		if rp.CanDelete() {
+			mutFields["delete_"+name] = &graphql.Field{
+				Type: graphql.Int,
+				Args: graphql.FieldConfigArgument{
+					"where": &graphql.ArgumentConfig{Type: graphql.NewNonNull(where)},
+				},
+				Resolve: e.deleteResolver(t, rp),
+			}
+			if hasPK {
+				pkIn, _ := scalar(pkType(t, pk)).(graphql.Input)
+				mutFields["delete_"+name+"_by_pk"] = &graphql.Field{
+					Type: graphql.Int,
+					Args: graphql.FieldConfigArgument{
+						pk: &graphql.ArgumentConfig{Type: graphql.NewNonNull(pkIn)},
+					},
+					Resolve: e.deleteByPKResolver(t, rp, pk),
+				}
+			}
+		}
+	}
+}
+
+// onConflictInput is the upsert target: the conflict columns and the update
+// set. Nil when the table has no primary key to conflict on.
+func (e *Engine) onConflictInput(t *Table) *graphql.InputObject {
+	pk, ok := t.PrimaryKey()
+	if !ok {
+		return nil
+	}
+	pkIn, _ := scalar(pkType(t, pk)).(graphql.Input)
+	return graphql.NewInputObject(graphql.InputObjectConfig{
+		Name: typeName(t) + "OnConflict",
+		Fields: graphql.InputObjectConfigFieldMap{
+			"constraint":     &graphql.InputObjectFieldConfig{Type: graphql.NewNonNull(pkIn)},
+			"update_columns": &graphql.InputObjectFieldConfig{Type: graphql.NewList(graphql.String)},
+		},
+	})
+}
+
+// pkType returns the SQL type of a table's primary key column.
+func pkType(t *Table, pk string) string {
+	if c, ok := t.Column(pk); ok {
+		return c.Type
+	}
+	return "INTEGER"
+}
+
+func (e *Engine) insertInput(t *Table, rp *Role) *graphql.InputObject {
+	fields := graphql.InputObjectConfigFieldMap{}
+	for _, c := range t.Columns {
+		if !rp.Allows(c.Name) {
+			continue
+		}
+		fields[c.Name] = &graphql.InputObjectFieldConfig{Type: scalar(c.Type)}
+	}
+	return graphql.NewInputObject(graphql.InputObjectConfig{
+		Name:   typeName(t) + "Insert",
+		Fields: fields,
+	})
+}
+
+func (e *Engine) setInput(t *Table, rp *Role) *graphql.InputObject {
+	key := typeName(t)
+	if e.setCache != nil {
+		if s, ok := e.setCache[key]; ok {
+			return s
+		}
+	}
+	fields := graphql.InputObjectConfigFieldMap{}
+	for _, c := range t.Columns {
+		if !rp.Allows(c.Name) {
+			continue
+		}
+		fields[c.Name] = &graphql.InputObjectFieldConfig{Type: scalar(c.Type)}
+	}
+	s := graphql.NewInputObject(graphql.InputObjectConfig{
+		Name:   typeName(t) + "Set",
+		Fields: fields,
+	})
+	if e.setCache != nil {
+		e.setCache[key] = s
+	}
+	return s
+}
+
+// whereInput is the filter grammar: per-column operators plus _and/_or/_not,
+// which nest, so a filter can be as deep as it needs to be.
+func (e *Engine) whereInput(t *Table, rp *Role) *graphql.InputObject {
+	key := typeName(t)
+	if e.whereCache != nil {
+		if w, ok := e.whereCache[key]; ok {
+			return w
+		}
+	}
+	fields := graphql.InputObjectConfigFieldMap{}
+	for _, c := range t.Columns {
+		if !rp.Allows(c.Name) {
+			continue
+		}
+		in, _ := scalar(c.Type).(graphql.Input)
+		list := graphql.NewList(in)
+		fields[c.Name] = &graphql.InputObjectFieldConfig{
+			Type: graphql.NewInputObject(graphql.InputObjectConfig{
+				Name: typeName(t) + c.Name + "Cmp",
+				Fields: graphql.InputObjectConfigFieldMap{
+					"_eq":      &graphql.InputObjectFieldConfig{Type: in},
+					"_neq":     &graphql.InputObjectFieldConfig{Type: in},
+					"_gt":      &graphql.InputObjectFieldConfig{Type: in},
+					"_gte":     &graphql.InputObjectFieldConfig{Type: in},
+					"_lt":      &graphql.InputObjectFieldConfig{Type: in},
+					"_lte":     &graphql.InputObjectFieldConfig{Type: in},
+					"_like":    &graphql.InputObjectFieldConfig{Type: graphql.String},
+					"_nlike":   &graphql.InputObjectFieldConfig{Type: graphql.String},
+					"_ilike":   &graphql.InputObjectFieldConfig{Type: graphql.String},
+					"_nilike":  &graphql.InputObjectFieldConfig{Type: graphql.String},
+					"_similar": &graphql.InputObjectFieldConfig{Type: graphql.String},
+					"_regex":   &graphql.InputObjectFieldConfig{Type: graphql.String},
+					"_iregex":  &graphql.InputObjectFieldConfig{Type: graphql.String},
+					"_in":      &graphql.InputObjectFieldConfig{Type: list},
+					"_nin":     &graphql.InputObjectFieldConfig{Type: list},
+					"_is_null": &graphql.InputObjectFieldConfig{Type: graphql.Boolean},
+				},
+			}),
+		}
+	}
+	where := graphql.NewInputObject(graphql.InputObjectConfig{
+		Name:   typeName(t) + "Where",
+		Fields: fields,
+	})
+	// Cache before recursing so a relationship cycle (notes -> authors -> notes)
+	// resolves to this same instance.
+	if e.whereCache != nil {
+		e.whereCache[key] = where
+	}
+	// _and/_or take a list of the same where; _not takes one.
+	where.AddFieldConfig("_and", &graphql.InputObjectFieldConfig{Type: graphql.NewList(where)})
+	where.AddFieldConfig("_or", &graphql.InputObjectFieldConfig{Type: graphql.NewList(where)})
+	where.AddFieldConfig("_not", &graphql.InputObjectFieldConfig{Type: where})
+	// A relationship name filters the parent by its related rows.
+	for _, rel := range e.relations(t, nil) {
+		target := e.Tables[strings.ToLower(rel.Table)]
+		if target == nil {
+			continue
+		}
+		where.AddFieldConfig(rel.Name, &graphql.InputObjectFieldConfig{Type: e.whereInput(target, &Role{})})
+	}
+	return where
+}
+
+var ascDesc = graphql.NewEnum(graphql.EnumConfig{
+	Name: "OrderDirection",
+	Values: graphql.EnumValueConfigMap{
+		"asc":  &graphql.EnumValueConfig{Value: "asc"},
+		"desc": &graphql.EnumValueConfig{Value: "desc"},
+	},
+})
+
+// jsonScalar passes structured values (the per-column aggregate maps) through
+// to the response as JSON.
+var jsonScalar = graphql.NewScalar(graphql.ScalarConfig{
+	Name:         "JSON",
+	Serialize:    func(v any) any { return v },
+	ParseValue:   func(v any) any { return v },
+	ParseLiteral: func(a ast.Value) any { return nil },
+})
+
+// aggregateType is the `<field>_aggregate` result: an `aggregate` object with a
+// row count plus per-column sum/avg/min/max maps, matching Hasura's shape.
+func (e *Engine) aggregateType(t *Table, rp *Role) *graphql.Object {
+	if e.aggCache != nil {
+		if a, ok := e.aggCache[typeName(t)]; ok {
+			return a
+		}
+	}
+	stats := graphql.NewObject(graphql.ObjectConfig{
+		Name: typeName(t) + "AggregateStats",
+		Fields: graphql.Fields{
+			"count": &graphql.Field{Type: graphql.Int},
+			"sum":   &graphql.Field{Type: jsonScalar},
+			"avg":   &graphql.Field{Type: jsonScalar},
+			"min":   &graphql.Field{Type: jsonScalar},
+			"max":   &graphql.Field{Type: jsonScalar},
+		},
+	})
+	agg := graphql.NewObject(graphql.ObjectConfig{
+		Name:   typeName(t) + "Aggregate",
+		Fields: graphql.Fields{"aggregate": &graphql.Field{Type: stats}},
+	})
+	if e.aggCache != nil {
+		e.aggCache[typeName(t)] = agg
+	}
+	return agg
+}
+
+// aggregateResolver runs one aggregate statement over the role's columns.
+func (e *Engine) aggregateResolver(t *Table, role string) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		return e.runAggregate(p.Context, t, role, asMap(p.Args["where"]), claims(p.Context))
+	}
+}
+
+// runAggregate builds and runs the aggregate statement for a table.
+func (e *Engine) runAggregate(ctx context.Context, t *Table, role string, where map[string]any, cl map[string]any) (any, error) {
+	b := e.backendFor(t)
+	d := b.Dialect()
+	qi := d.QuoteIdent
+	rp := policyOrFull(e.Policies[strings.ToLower(t.Qualified())]).role(role)
+
+	exprs := []string{"count(*) AS \"count\""}
+	for _, c := range t.Columns {
+		if !rp.Allows(c.Name) {
+			continue
+		}
+		col := qi(c.Name)
+		exprs = append(exprs,
+			"sum("+col+") AS \"sum_"+c.Name+"\"",
+			"avg("+col+") AS \"avg_"+c.Name+"\"",
+			"min("+col+") AS \"min_"+c.Name+"\"",
+			"max("+col+") AS \"max_"+c.Name+"\"")
+	}
+	sql := "SELECT " + strings.Join(exprs, ", ") + " FROM " + qi(t.Schema) + "." + qi(t.Name)
+	var args []any
+	if where != nil {
+		cond, _ := renderWhere(d, qi, where, cl, &args)
+		if cond != "" {
+			sql += " WHERE " + cond
+		}
+	}
+	rows, err := b.Runtime().Query(ctx, sql, args)
+	if err != nil {
+		return nil, err
+	}
+	sum, avg, mn, mx := map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}
+	out := map[string]any{"count": 0, "sum": sum, "avg": avg, "min": mn, "max": mx}
+	if len(rows) == 0 {
+		return map[string]any{"aggregate": out}, nil
+	}
+	row := rows[0]
+	out["count"] = row["count"]
+	for k, v := range row {
+		switch {
+		case strings.HasPrefix(k, "sum_"):
+			sum[strings.TrimPrefix(k, "sum_")] = v
+		case strings.HasPrefix(k, "avg_"):
+			avg[strings.TrimPrefix(k, "avg_")] = v
+		case strings.HasPrefix(k, "min_"):
+			mn[strings.TrimPrefix(k, "min_")] = v
+		case strings.HasPrefix(k, "max_"):
+			mx[strings.TrimPrefix(k, "max_")] = v
+		}
+	}
+	return map[string]any{"aggregate": out}, nil
+}
+func (e *Engine) orderInput(t *Table, rp *Role) *graphql.InputObject {
+	key := typeName(t)
+	if e.orderCache != nil {
+		if o, ok := e.orderCache[key]; ok {
+			return o
+		}
+	}
+	fields := graphql.InputObjectConfigFieldMap{}
+	for _, c := range t.Columns {
+		if !rp.Allows(c.Name) {
+			continue
+		}
+		fields[c.Name] = &graphql.InputObjectFieldConfig{Type: ascDesc}
+	}
+	o := graphql.NewInputObject(graphql.InputObjectConfig{
+		Name:   typeName(t) + "Order",
+		Fields: fields,
+	})
+	if e.orderCache != nil {
+		e.orderCache[key] = o
+	}
+	return o
+}
+
+// listArgs are the args every root and relationship field accepts for paging.
+func listArgs(order *graphql.InputObject) graphql.FieldConfigArgument {
+	return graphql.FieldConfigArgument{
+		"limit":    &graphql.ArgumentConfig{Type: graphql.Int},
+		"offset":   &graphql.ArgumentConfig{Type: graphql.Int},
+		"order_by": &graphql.ArgumentConfig{Type: graphql.NewList(order)},
+	}
+}
+
+func (e *Engine) selectResolver(t *Table, pol *TablePolicy, role string) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		if p.Context == nil {
+			p.Context = context.Background()
+		}
+		sel, err := selection(p.Info)
+		if err != nil {
+			return nil, err
+		}
+		var args []any
+		b := e.backendFor(t)
+		sql, err := CompileSelect(sel, CompileOptions{
+			Table: t, Policy: pol, Role: role, Claims: claims(p.Context), Dialect: b.Dialect(),
+			Where: asMap(p.Args["where"]), Args: &args,
+		}, e.Tables)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := b.Runtime().Query(p.Context, sql, args)
+		if err != nil {
+			return nil, err
+		}
+		out, err := decodeRows(b.Dialect(), rows)
+		if err != nil {
+			return nil, err
+		}
+		if err := e.fillCrossBackend(p.Context, t, pol, sel, out, claims(p.Context)); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+}
+
+// fillCrossBackend resolves relationship fields whose target lives on another
+// backend. The compiler left them out of the single statement; here each row is
+// stitched by querying the child backend with the mapping bound to the row's
+// own values.
+func (e *Engine) fillCrossBackend(ctx context.Context, t *Table, pol *TablePolicy, sel *SelectionSet, out any, claims map[string]any) error {
+	list, _ := out.([]any)
+	if len(list) == 0 || sel == nil {
+		return nil
+	}
+	for _, f := range sel.Fields {
+		if f.Select == nil {
+			continue
+		}
+		rel, ok := e.relationFor(pol, t, f.Name)
+		if !ok {
+			continue
+		}
+		target := e.Tables[strings.ToLower(rel.Table)]
+		if target == nil || e.sameBackend(t, target) {
+			continue
+		}
+		cb := e.backendFor(target)
+		for _, item := range list {
+			row, _ := item.(map[string]any)
+			if row == nil {
+				continue
+			}
+			where := map[string]any{}
+			for local, remote := range rel.Mapping {
+				where[remote] = row[local]
+			}
+			var args []any
+			childSQL, err := CompileSelect(f.Select, CompileOptions{
+				Table: target, Dialect: cb.Dialect(), Where: where, Claims: claims, Args: &args,
+			}, e.Tables)
+			if err != nil {
+				return err
+			}
+			crows, err := cb.Runtime().Query(ctx, childSQL, args)
+			if err != nil {
+				return err
+			}
+			child, err := decodeRows(cb.Dialect(), crows)
+			if err != nil {
+				return err
+			}
+			if rel.Many {
+				row[f.Alias] = child
+			} else if l, _ := child.([]any); len(l) > 0 {
+				row[f.Alias] = l[0]
+			} else {
+				row[f.Alias] = nil
+			}
+		}
+	}
+	return nil
+}
+
+// relationFor finds a relationship by field name, declared or implied by the
+// foreign key graph.
+func (e *Engine) relationFor(pol *TablePolicy, t *Table, name string) (Relation, bool) {
+	for _, r := range e.relations(t, pol) {
+		if r.Name == name {
+			return r, true
+		}
+	}
+	return Relation{}, false
+}
+
+func (e *Engine) subscribeResolver(t *Table, pol *TablePolicy, role string) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		if p.Context == nil {
+			p.Context = context.Background()
+		}
+		out := make(chan any, 1)
+		rt := e.backendFor(t).Runtime()
+		go func() {
+			defer close(out)
+			// The current state goes out first, so a subscriber sees the rows
+			// that already exist instead of waiting for the next write.
+			if v, err := e.selectResolver(t, pol, role)(p); err == nil {
+				out <- v
+			}
+			last := rt.GenFor(t.Schema)
+			for {
+				select {
+				case <-p.Context.Done():
+					return
+				case <-timeAfter(pollInterval):
+				}
+				gen := rt.GenFor(t.Schema)
+				if gen == last {
+					continue
+				}
+				last = gen
+				if v, err := e.selectResolver(t, pol, role)(p); err == nil {
+					out <- v
+				}
+			}
+		}()
+		return out, nil
+	}
+}
+
+// streamResolver emits batches of rows ordered by the primary key, advancing a
+// cursor, the Hasura `_stream` shape. It re-queries when the schema generation
+// moves, so a subscriber sees new rows without re-running the whole selection.
+func (e *Engine) streamResolver(t *Table, pol *TablePolicy, role string) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		if p.Context == nil {
+			p.Context = context.Background()
+		}
+		pk, hasPK := t.PrimaryKey()
+		if !hasPK {
+			return nil, fmt.Errorf("graphql: %s has no primary key to stream by", t.Qualified())
+		}
+		batch := 100
+		if n, ok := p.Args["batch_size"].(int); ok && n > 0 {
+			batch = n
+		}
+		cursor := ""
+		if c, ok := p.Args["cursor"].(string); ok {
+			cursor = c
+		}
+		out := make(chan any, 1)
+		rt := e.backendFor(t).Runtime()
+		go func() {
+			defer close(out)
+			last := rt.GenFor(t.Schema)
+			for {
+				rows, err := e.streamBatch(p.Context, t, pol, role, pk, cursor, batch, p.Args["where"])
+				if err != nil {
+					return
+				}
+				if len(rows) > 0 {
+					out <- rows
+					if v, ok := rows[len(rows)-1][pk]; ok {
+						cursor = fmt.Sprintf("%v", v)
+					}
+					continue
+				}
+				select {
+				case <-p.Context.Done():
+					return
+				case <-timeAfter(pollInterval):
+				}
+				if gen := rt.GenFor(t.Schema); gen != last {
+					last = gen
+				}
+			}
+		}()
+		return out, nil
+	}
+}
+
+// streamBatch reads one page of rows with pk > cursor, ordered by pk.
+func (e *Engine) streamBatch(ctx context.Context, t *Table, pol *TablePolicy, role, pk, cursor string, batch int, whereArg any) ([]map[string]any, error) {
+	b := e.backendFor(t)
+	d := b.Dialect()
+	where := asMap(whereArg)
+	if where == nil {
+		where = map[string]any{}
+	}
+	if cursor != "" {
+		where[pk] = map[string]any{"_gt": cursor}
+	}
+	sel := &SelectionSet{Fields: []SelectedField{{Alias: pk, Name: pk}}, Args: map[string]any{
+		"limit": batch, "order_by": []any{map[string]any{pk: "asc"}},
+	}}
+	opts := CompileOptions{Table: t, Policy: pol, Role: role, Dialect: d, Where: where}
+	var args []any
+	opts.Args = &args
+	sql, err := CompileSelect(sel, opts, e.Tables)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := b.Runtime().Query(ctx, sql, args)
+	if err != nil {
+		return nil, err
+	}
+	v, err := decodeRows(d, rows)
+	if err != nil {
+		return nil, err
+	}
+	list, _ := v.([]any)
+	out := make([]map[string]any, 0, len(list))
+	for _, x := range list {
+		if m, ok := x.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func (e *Engine) insertResolver(t *Table, rp *Role) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		obj, _ := p.Args["object"].(map[string]any)
+		cols, vals := splitObject(t, rp, obj)
+		if len(cols) == 0 {
+			return nil, fmt.Errorf("graphql: nothing to insert")
+		}
+		b := e.backendFor(t)
+		d := b.Dialect()
+		qi := d.QuoteIdent
+		placeholders := make([]string, len(cols))
+		args := make([]any, len(cols))
+		for i, c := range cols {
+			placeholders[i] = d.Placeholder(i + 1)
+			args[i] = vals[c]
+		}
+		sql := "INSERT INTO " + qi(t.Schema) + "." + qi(t.Name) +
+			" (" + quoteList(d, cols) + ") VALUES (" + strings.Join(placeholders, ", ") + ")"
+		if oc, ok := p.Args["on_conflict"].(map[string]any); ok {
+			sql += " " + e.onConflictClause(d, t, oc)
+		}
+		if d.SupportsReturning() {
+			// RETURNING * so the response carries every column, not only the
+			// ones inserted: a selection may ask for a column the insert did
+			// not set.
+			sql += " RETURNING *"
+			res, err := b.Runtime().Write(p.Context, t.Schema, sql, args, true)
+			if err != nil {
+				return nil, err
+			}
+			if len(res.Rows) == 0 {
+				return map[string]any{}, nil
+			}
+			return res.Rows[0], nil
+		}
+		// No RETURNING (MySQL): write, then read the row back by last insert id
+		// when the table has a single primary key.
+		if _, err := b.Runtime().Write(p.Context, t.Schema, sql, args, false); err != nil {
+			return nil, err
+		}
+		if expr := d.LastInsertIDExpr(); expr != "" {
+			if pk, ok := t.PrimaryKey(); ok {
+				back := "SELECT * FROM " + qi(t.Schema) + "." + qi(t.Name) + " WHERE " + qi(pk) + " = " + expr
+				rows, err := b.Runtime().Query(p.Context, back, nil)
+				if err != nil {
+					return nil, err
+				}
+				if len(rows) > 0 {
+					return rows[0], nil
+				}
+			}
+		}
+		return map[string]any{}, nil
+	}
+}
+
+func (e *Engine) insertManyResolver(t *Table, rp *Role) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		objs, _ := p.Args["objects"].([]any)
+		var affected int64
+		for _, o := range objs {
+			m, _ := o.(map[string]any)
+			res, err := e.insertResolver(t, rp)(graphql.ResolveParams{Context: p.Context, Args: map[string]any{"object": m}})
+			if err != nil {
+				return nil, err
+			}
+			_ = res
+			affected++
+		}
+		return affected, nil
+	}
+}
+
+func (e *Engine) updateByPKResolver(t *Table, rp *Role, pk string) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		where := map[string]any{pk: map[string]any{"_eq": p.Args[pk]}}
+		args := map[string]any{"where": where, "_set": p.Args["_set"]}
+		return e.updateResolver(t, rp)(graphql.ResolveParams{Context: p.Context, Args: args})
+	}
+}
+
+func (e *Engine) deleteByPKResolver(t *Table, rp *Role, pk string) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		where := map[string]any{pk: map[string]any{"_eq": p.Args[pk]}}
+		return e.deleteResolver(t, rp)(graphql.ResolveParams{Context: p.Context, Args: map[string]any{"where": where}})
+	}
+}
+
+// onConflictClause renders an upsert tail. constraint names the conflict column
+// (the primary key); update_columns lists the columns to set on conflict, or
+// empty for "update everything".
+func (e *Engine) onConflictClause(d Dialect, t *Table, oc map[string]any) string {
+	qi := d.QuoteIdent
+	constraint, _ := oc["constraint"].(string)
+	if constraint == "" {
+		if pk, ok := t.PrimaryKey(); ok {
+			constraint = pk
+		}
+	}
+	if constraint == "" {
+		return ""
+	}
+	cols := asStringSlice(oc["update_columns"])
+	if len(cols) == 0 {
+		for _, c := range t.Columns {
+			if !strings.EqualFold(c.Name, constraint) {
+				cols = append(cols, c.Name)
+			}
+		}
+	}
+	sets := make([]string, 0, len(cols))
+	for _, c := range cols {
+		sets = append(sets, qi(c)+" = excluded."+qi(c))
+	}
+	return "ON CONFLICT (" + qi(constraint) + ") DO UPDATE SET " + strings.Join(sets, ", ")
+}
+
+func asStringSlice(v any) []string {
+	l, _ := v.([]any)
+	out := make([]string, 0, len(l))
+	for _, x := range l {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (e *Engine) updateResolver(t *Table, rp *Role) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		set, _ := p.Args["_set"].(map[string]any)
+		where, _ := p.Args["where"].(map[string]any)
+		cols, vals := splitObject(t, rp, set)
+		if len(cols) == 0 {
+			return int64(0), nil
+		}
+		b := e.backendFor(t)
+		d := b.Dialect()
+		qi := d.QuoteIdent
+		sets := make([]string, 0, len(cols))
+		args := make([]any, 0, len(cols))
+		for _, c := range cols {
+			sets = append(sets, qi(c)+" = "+d.Placeholder(len(args)+1))
+			args = append(args, vals[c])
+		}
+		cond, condArgs := e.whereClause(d, t, rp, where, claims(p.Context))
+		args = append(args, condArgs...)
+		sql := "UPDATE " + qi(t.Schema) + "." + qi(t.Name) +
+			" SET " + strings.Join(sets, ", ") + " WHERE " + cond
+		res, err := b.Runtime().Write(p.Context, t.Schema, sql, args, false)
+		if err != nil {
+			return nil, err
+		}
+		return res.Affected, nil
+	}
+}
+
+func (e *Engine) deleteResolver(t *Table, rp *Role) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		where, _ := p.Args["where"].(map[string]any)
+		b := e.backendFor(t)
+		d := b.Dialect()
+		qi := d.QuoteIdent
+		cond, args := e.whereClause(d, t, rp, where, claims(p.Context))
+		sql := "DELETE FROM " + qi(t.Schema) + "." + qi(t.Name) + " WHERE " + cond
+		res, err := b.Runtime().Write(p.Context, t.Schema, sql, args, false)
+		if err != nil {
+			return nil, err
+		}
+		return res.Affected, nil
+	}
+}
+
+// whereClause renders the role's own filter, then the request's, so a role can
+// never widen its own scope. The request filter supports _and/_or/_not and the
+// per-column operators, nested to any depth.
+func (e *Engine) whereClause(d Dialect, t *Table, rp *Role, where map[string]any, claims map[string]any) (string, []any) {
+	qi := d.QuoteIdent
+	var parts []string
+	var args []any
+	if rp != nil {
+		for col, v := range rp.Update.Filter {
+			parts = append(parts, qi(col)+" = "+d.Placeholder(len(args)+1))
+			args = append(args, resolveSessionVar(v, claims))
+		}
+	}
+	// Reuse the compiler's relationship-aware renderer so a mutation's where can
+	// filter by a related table (EXISTS), not just by columns.
+	c := &Compiler{tables: e.Tables, dialect: d}
+	if cond, _ := c.renderWhere(t, where, CompileOptions{Claims: claims, Args: &args}); cond != "" {
+		parts = append(parts, cond)
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "1 = 1")
+	}
+	return strings.Join(parts, " AND "), args
+}
+
+// renderWhere turns one where map into a SQL condition, appending bind args to
+// *args and returning the condition ("" for an empty map).
+func renderWhere(d Dialect, qi func(string) string, where map[string]any, claims map[string]any, args *[]any) (string, []any) {
+	var parts []string
+	ph := func() string { return d.Placeholder(len(*args) + 1) }
+	for key, v := range where {
+		switch strings.ToLower(key) {
+		case "_and":
+			parts = append(parts, renderAndOr(d, qi, v, claims, args, " AND "))
+		case "_or":
+			parts = append(parts, renderAndOr(d, qi, v, claims, args, " OR "))
+		case "_not":
+			if sub, _ := renderWhere(d, qi, asMap(v), claims, args); sub != "" {
+				parts = append(parts, "NOT ("+sub+")")
+			}
+		default:
+			col := qi(key)
+			for op, val := range asMap(v) {
+				switch strings.ToLower(op) {
+				case "_is_null":
+					if b, _ := val.(bool); b {
+						parts = append(parts, col+" IS NULL")
+					} else {
+						parts = append(parts, col+" IS NOT NULL")
+					}
+				case "_in", "_nin":
+					list := asList(val)
+					if len(list) == 0 {
+						if op == "_in" {
+							parts = append(parts, "1 = 0")
+						} else {
+							parts = append(parts, "1 = 1")
+						}
+						continue
+					}
+					phs := make([]string, len(list))
+					for i, item := range list {
+						phs[i] = ph()
+						*args = append(*args, item)
+					}
+					neg := ""
+					if op == "_nin" {
+						neg = "NOT "
+					}
+					parts = append(parts, col+" "+neg+"IN ("+strings.Join(phs, ", ")+")")
+				default:
+					if lk, ok := likeOp(d, strings.ToLower(op)); ok {
+						parts = append(parts, col+" "+lk+" "+ph())
+						*args = append(*args, resolveSessionVar(val, claims))
+						continue
+					}
+					// A pattern operator the engine lacks is skipped, not
+					// silently turned into equality.
+					switch strings.ToLower(op) {
+					case "_similar", "_regex", "_iregex":
+						continue
+					}
+					parts = append(parts, col+" "+sqlOp(op)+" "+ph())
+					*args = append(*args, resolveSessionVar(val, claims))
+				}
+			}
+		}
+	}
+	return strings.Join(parts, " AND "), *args
+}
+
+// likeOp maps a LIKE/pattern operator to the dialect's SQL. Regex and SIMILAR
+// are only emitted where the engine has them; elsewhere they are skipped.
+func likeOp(d Dialect, op string) (string, bool) {
+	switch op {
+	case "_like":
+		return "LIKE", true
+	case "_nlike":
+		return "NOT LIKE", true
+	case "_ilike":
+		return d.ILike(), true
+	case "_nilike":
+		return "NOT " + d.ILike(), true
+	case "_similar":
+		if d.Similar() != "" {
+			return d.Similar(), true
+		}
+	case "_regex":
+		if r := d.Regex(false); r != "" {
+			return r, true
+		}
+	case "_iregex":
+		if r := d.Regex(true); r != "" {
+			return r, true
+		}
+	}
+	return "", false
+}
+
+func renderAndOr(d Dialect, qi func(string) string, v any, claims map[string]any, args *[]any, join string) string {
+	var subs []string
+	for _, item := range asList(v) {
+		if s, _ := renderWhere(d, qi, asMap(item), claims, args); s != "" {
+			subs = append(subs, "("+s+")")
+		}
+	}
+	return strings.Join(subs, join)
+}
+
+func asMap(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	return m
+}
+
+func asList(v any) []any {
+	l, _ := v.([]any)
+	return l
+}
+
+func splitObject(t *Table, rp *Role, obj map[string]any) ([]string, map[string]any) {
+	cols := make([]string, 0, len(obj))
+	vals := map[string]any{}
+	for k, v := range obj {
+		c, ok := t.Column(k)
+		if !ok || !rp.Allows(c.Name) || v == nil {
+			continue
+		}
+		cols = append(cols, c.Name)
+		vals[c.Name] = v
+	}
+	return cols, vals
+}
+
+func decodeRows(d Dialect, rows []map[string]any) (any, error) {
+	if len(rows) == 0 {
+		return []any{}, nil
+	}
+	raw, ok := d.DecodeJSON(rows[0]["data"])
+	if !ok {
+		return []any{}, nil
+	}
+	var out any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("graphql: decode: %w", err)
+	}
+	return out, nil
+}
+
+func selection(info graphql.ResolveInfo) (*SelectionSet, error) {
+	if len(info.FieldASTs) == 0 || info.FieldASTs[0].SelectionSet == nil {
+		return nil, fmt.Errorf("graphql: field has no selection")
+	}
+	sel, err := convertSelection(info.FieldASTs[0].SelectionSet, info.Fragments)
+	if err != nil {
+		return nil, err
+	}
+	// The root field's own arguments (limit) ride on the selection set, not on
+	// a child field.
+	if args := fieldArgs(info.FieldASTs[0]); len(args) > 0 {
+		sel.Args = args
+	}
+	return sel, nil
+}
+
+func fieldArgs(f *ast.Field) map[string]any {
+	if len(f.Arguments) == 0 {
+		return nil
+	}
+	out := map[string]any{}
+	for _, a := range f.Arguments {
+		out[a.Name.Value] = literalValue(a.Value)
+	}
+	return out
+}
+
+func claims(ctx context.Context) map[string]any {
+	if ctx == nil {
+		return map[string]any{}
+	}
+	if c, ok := ctx.Value(claimsKey).(map[string]any); ok {
+		return c
+	}
+	return map[string]any{}
+}
+
+func sqlOp(op string) string {
+	switch op {
+	case "_eq":
+		return "="
+	case "_neq":
+		return "!="
+	case "_gt":
+		return ">"
+	case "_gte":
+		return ">="
+	case "_lt":
+		return "<"
+	case "_lte":
+		return "<="
+	case "_like":
+		return "LIKE"
+	default:
+		return "="
+	}
+}
+
+func quoteList(d Dialect, cols []string) string {
+	out := make([]string, len(cols))
+	for i, c := range cols {
+		out[i] = d.QuoteIdent(c)
+	}
+	return strings.Join(out, ", ")
+}
+
+// fieldName is the GraphQL name of a table: `app.notes` becomes `app_notes`.
+func fieldName(t *Table) string {
+	return strings.ReplaceAll(t.Qualified(), ".", "_")
+}
+
+// typeName is the GraphQL type of a table: `app.notes` becomes `AppNotes`.
+func typeName(t *Table) string {
+	parts := strings.Split(t.Qualified(), ".")
+	for i, p := range parts {
+		if p == "" {
+			continue
+		}
+		parts[i] = strings.ToUpper(p[:1]) + p[1:]
+	}
+	return strings.Join(parts, "")
+}
+
+// scalar maps a column type to a GraphQL scalar. It accepts the type names all
+// three engines report (SQLite's own, and information_schema's for PostgreSQL
+// and MySQL); anything unrecognized is a string, which is always safe.
+func scalar(sqlType string) graphql.Output {
+	switch strings.ToUpper(sqlType) {
+	case "INT", "INTEGER", "INT2", "INT4", "INT8", "BIGINT", "SMALLINT",
+		"SERIAL", "BIGSERIAL", "TINYINT", "MEDIUMINT":
+		return graphql.Int
+	case "REAL", "FLOAT", "FLOAT4", "FLOAT8", "DOUBLE", "DOUBLE PRECISION",
+		"NUMERIC", "DECIMAL":
+		return graphql.Float
+	case "BOOL", "BOOLEAN":
+		return graphql.Boolean
+	default:
+		return graphql.String
+	}
+}
+
+func (p *TablePolicy) fields() []Field {
+	if p == nil {
+		return nil
+	}
+	return p.Fields
+}

@@ -1,0 +1,26 @@
+{
+	admin localhost:2019
+
+	sqlite {
+		database main {
+			attach app /var/lib/caddy/app.db {
+				migrate /srv/www/migrations
+			}
+		}
+	}
+}
+
+:80 {
+	# GraphQL over the database declared above. Exposed tables are the whole
+	# policy; everything else is invisible.
+	handle /graphql {
+		graphql {
+			database main
+			expose app.notes
+		}
+	}
+
+	handle {
+		respond "ok" 200
+	}
+}

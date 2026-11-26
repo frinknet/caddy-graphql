@@ -1,0 +1,474 @@
+package plugin
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	gql "github.com/graphql-go/graphql"
+	"go.uber.org/zap"
+
+	"github.com/frinknet/caddy-graphql/pkg/graphql"
+)
+
+// Source is one backend/database pair the endpoint borrows. A graphql block may
+// name several, and their tables merge into one schema.
+type Source struct {
+	Backend  string `json:"backend,omitempty"`
+	Database string `json:"database,omitempty"`
+}
+
+// GraphQL serves one GraphQL endpoint over databases this process already
+// declares with database plugins (caddy-sqlite, caddy-pgsql, caddy-mysql). It
+// opens no connection: reads, writes and subscriptions run through the borrowed
+// clusters, so batching, the cache, migrations and readonly stay the backend
+// plugins'. Several backends can be merged into one endpoint; the SQL dialect is
+// chosen per backend, so one handler serves all three engines unchanged.
+type GraphQL struct {
+	Sources  []Source         `json:"sources,omitempty"`
+	Backend  string           `json:"backend,omitempty"`
+	Database string           `json:"database,omitempty"`
+	Role     string           `json:"role,omitempty"`
+	Policy   string           `json:"policy,omitempty"`
+	Remote   string           `json:"remote,omitempty"`
+	Remotes  []Remote         `json:"remotes,omitempty"`
+	Exposes  []graphql.Expose `json:"exposes,omitempty"`
+
+	engine *graphql.Engine
+	client *http.Client
+	log    *zap.Logger
+}
+
+// Remote is a stitched remote schema: its root fields merge into the local one.
+type Remote struct {
+	Name string `json:"name,omitempty"`
+	URL  string `json:"url,omitempty"`
+}
+
+// backend returns the single-backend default, sqlite.
+func (m *GraphQL) backend() string {
+	if m.Backend == "" {
+		return "sqlite"
+	}
+	return m.Backend
+}
+
+// sources is the effective list of backends to borrow: the explicit Sources, or
+// the single legacy backend/database pair.
+func (m *GraphQL) sources() []Source {
+	if len(m.Sources) > 0 {
+		return m.Sources
+	}
+	return []Source{{Backend: m.backend(), Database: m.Database}}
+}
+
+func (*GraphQL) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{
+		ID:  "http.handlers.graphql",
+		New: func() caddy.Module { return new(GraphQL) },
+	}
+}
+
+// ParseGraphQL adapts the `graphql` directive.
+func ParseGraphQL(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
+	m := new(GraphQL)
+	if err := m.UnmarshalCaddyfile(h.Dispenser); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (m *GraphQL) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+	d.Next()
+	for n := d.Nesting(); d.NextBlock(n); {
+		switch d.Val() {
+		case "backend":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			name := d.Val()
+			if d.NextBlock(n + 1) {
+				// Block form: backend <name> { database <db> } — repeatable,
+				// so several backends merge into one endpoint.
+				src := Source{Backend: name}
+				for {
+					switch d.Val() {
+					case "database":
+						if !d.NextArg() {
+							return d.ArgErr()
+						}
+						src.Database = d.Val()
+					default:
+						return d.Errf("graphql: unknown backend option %q", d.Val())
+					}
+					if !d.NextBlock(n + 1) {
+						break
+					}
+				}
+				m.Sources = append(m.Sources, src)
+			} else {
+				m.Backend = name
+			}
+		case "databases":
+			// One line, many backends: databases sqlite:main pgsql:main mysql:main
+			args := d.RemainingArgs()
+			if len(args) == 0 {
+				return d.ArgErr()
+			}
+			for _, tok := range args {
+				backend, database, ok := strings.Cut(tok, ":")
+				if !ok || backend == "" || database == "" {
+					return d.Errf("graphql: database %q must be backend:database", tok)
+				}
+				m.Sources = append(m.Sources, Source{Backend: backend, Database: database})
+			}
+		case "database":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			m.Database = d.Val()
+		case "remote":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			first := d.Val()
+			if d.NextArg() {
+				// remote <name> <url>: a stitched remote schema.
+				m.Remotes = append(m.Remotes, Remote{Name: first, URL: d.Val()})
+			} else {
+				// remote <url>: a passthrough proxy.
+				m.Remote = first
+			}
+		case "role":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			m.Role = d.Val()
+		case "policy":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			m.Policy = d.Val()
+		case "expose":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			ex := graphql.Expose{Table: d.Val()}
+			for d.NextBlock(n + 1) {
+				switch d.Val() {
+				case "reads":
+					ex.Reads = append(ex.Reads, d.RemainingArgs()...)
+				case "writes":
+					ex.HasWrites = true
+					ex.Writes = append(ex.Writes, d.RemainingArgs()...)
+				default:
+					return d.Errf("graphql: unknown expose option %q", d.Val())
+				}
+			}
+			m.Exposes = append(m.Exposes, ex)
+		default:
+			return d.Errf("graphql: unknown option %q", d.Val())
+		}
+	}
+	if len(m.Exposes) == 0 && m.Remote == "" {
+		return d.Err("graphql: at least one expose is required")
+	}
+	return nil
+}
+
+func (m *GraphQL) Provision(ctx caddy.Context) error {
+	m.log = ctx.Logger(m)
+	if m.Role == "" {
+		m.Role = "anonymous"
+	}
+	if m.client == nil {
+		m.client = &http.Client{Timeout: 30 * time.Second}
+	}
+	if m.Remote != "" {
+		// Remote passthrough: no local engine, the handler proxies upstream.
+		return nil
+	}
+	merged := map[string]*graphql.Table{}
+	for i, src := range m.sources() {
+		site, err := borrow(ctx, src.Backend, src.Database)
+		if err != nil {
+			return err
+		}
+		d := site.Dialect()
+
+		// Collect the distinct schemas to introspect from the exposed tables
+		// this backend declares. An expose naming a schema the backend does not
+		// own is left for another source (or caught by the presence check).
+		seen := map[string]bool{}
+		var schemas []string
+		for _, ex := range m.Exposes {
+			canonical, ok := site.CanonicalSchema(schemaOf(ex.Table))
+			if !ok {
+				continue
+			}
+			if !seen[canonical] {
+				seen[canonical] = true
+				schemas = append(schemas, canonical)
+			}
+		}
+		if len(schemas) == 0 {
+			continue
+		}
+		tables, err := d.Introspect(ctx, site.Anchor(), schemas)
+		if err != nil {
+			return err
+		}
+		key := fmt.Sprintf("%s/%s#%d", src.Backend, src.Database, i)
+		for k, tb := range tables {
+			// First backend in the list wins: an expose resolves against each
+			// configured database in order, and the first that actually has the
+			// table provides it.
+			if _, exists := merged[k]; exists {
+				continue
+			}
+			tb.Backend = site
+			tb.BackendKey = key
+			merged[k] = tb
+		}
+	}
+
+	policies := map[string]*graphql.TablePolicy{}
+	for _, ex := range m.Exposes {
+		key := strings.ToLower(ex.Table)
+		if _, ok := merged[key]; !ok {
+			return fmt.Errorf("graphql: exposed table %q is not in any configured database", ex.Table)
+		}
+		pol, err := graphql.LoadPolicy(m.Policy, ex.Table)
+		if err != nil {
+			return err
+		}
+		policies[key] = pol
+	}
+	m.engine = &graphql.Engine{
+		Tables:   merged,
+		Policies: policies,
+		Exposes:  m.Exposes,
+	}
+	// Stitched remote schemas: introspect each upstream and merge its root
+	// fields into the local schema.
+	for _, r := range m.Remotes {
+		fields, err := introspectRemote(ctx, r.URL)
+		if err != nil {
+			return fmt.Errorf("graphql: remote %s: %w", r.Name, err)
+		}
+		m.engine.Remotes = append(m.engine.Remotes, graphql.RemoteSource{
+			Name: r.Name, URL: r.URL, Client: m.client, Fields: fields,
+		})
+	}
+	// Build every role's schema now, so a bad policy fails validation rather
+	// than the first request.
+	for _, ex := range m.Exposes {
+		for _, role := range append(append([]string{}, ex.Reads...), ex.Writes...) {
+			if _, err := m.engine.Schema(role); err != nil {
+				return fmt.Errorf("graphql: role %q: %w", role, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (m *GraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	if m.Remote != "" {
+		return m.serveRemote(w, r)
+	}
+	repl, _ := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+	role := m.Role
+	if repl != nil {
+		role = repl.ReplaceAll(role, "")
+	}
+	if role == "" {
+		role = "anonymous"
+	}
+	if !m.engine.Known(role) {
+		return caddyhttp.Error(http.StatusForbidden, fmt.Errorf("role %q is not configured", role))
+	}
+	schema, err := m.engine.Schema(role)
+	if err != nil {
+		return caddyhttp.Error(http.StatusForbidden, fmt.Errorf("role %q: %w", role, err))
+	}
+
+	// A WebSocket upgrade is a subscription transport, not a request body: the
+	// client sends operations as messages after the handshake.
+	if isWebSocketUpgrade(r) {
+		return m.serveWS(w, r, schema, hasuraClaims(r))
+	}
+
+	var req struct {
+		Query         string         `json:"query"`
+		Variables     map[string]any `json:"variables"`
+		OperationName string         `json:"operationName"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		return caddyhttp.Error(http.StatusBadRequest, err)
+	}
+	ctx := graphql.WithClaims(r.Context(), hasuraClaims(r))
+
+	if isSubscription(r, req.Query) {
+		return m.serveSSE(w, schema, req, ctx)
+	}
+	res := gql.Do(gql.Params{
+		Schema:         schema,
+		RequestString:  req.Query,
+		VariableValues: req.Variables,
+		OperationName:  req.OperationName,
+		Context:        ctx,
+	})
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(res)
+}
+
+type graphQLRequest struct {
+	Query         string         `json:"query"`
+	Variables     map[string]any `json:"variables"`
+	OperationName string         `json:"operationName"`
+}
+
+// introspectRemote asks an upstream GraphQL endpoint for its root query fields.
+func introspectRemote(ctx context.Context, url string) ([]string, error) {
+	q := `{ __schema { queryType { fields { name } } } }`
+	payload, _ := json.Marshal(map[string]any{"query": q})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Data struct {
+			Schema struct {
+				QueryType struct {
+					Fields []struct {
+						Name string `json:"name"`
+					} `json:"fields"`
+				} `json:"queryType"`
+			} `json:"__schema"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, f := range out.Data.Schema.QueryType.Fields {
+		if !strings.HasPrefix(f.Name, "__") {
+			names = append(names, f.Name)
+		}
+	}
+	return names, nil
+}
+
+// serveRemote proxies the request to the upstream GraphQL endpoint declared by
+// `remote`, forwarding the body and headers and copying the response back. This
+// is the passthrough source: a remote schema is reached as-is, not stitched.
+func (m *GraphQL) serveRemote(w http.ResponseWriter, r *http.Request) error {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return caddyhttp.Error(http.StatusBadRequest, err)
+	}
+	up, err := http.NewRequestWithContext(r.Context(), http.MethodPost, m.Remote, bytes.NewReader(body))
+	if err != nil {
+		return caddyhttp.Error(http.StatusBadGateway, err)
+	}
+	up.Header.Set("Content-Type", "application/json")
+	if role := r.Header.Get("X-Hasura-Role"); role != "" {
+		up.Header.Set("X-Hasura-Role", role)
+	}
+	resp, err := m.client.Do(up)
+	if err != nil {
+		return caddyhttp.Error(http.StatusBadGateway, err)
+	}
+	defer resp.Body.Close()
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, err = io.Copy(w, resp.Body)
+	return err
+}
+
+// serveSSE streams a subscription as Server-Sent Events, one frame per result.
+func (m *GraphQL) serveSSE(w http.ResponseWriter, schema gql.Schema, req graphQLRequest, ctx context.Context) error {
+	// Caddy's writer does not implement http.Flusher directly; the response
+	// controller reaches the underlying one.
+	ctrl := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	events := gql.Subscribe(gql.Params{
+		Schema:         schema,
+		RequestString:  req.Query,
+		VariableValues: req.Variables,
+		OperationName:  req.OperationName,
+		Context:        ctx,
+	})
+	for res := range events {
+		payload, err := json.Marshal(res)
+		if err != nil {
+			return caddyhttp.Error(http.StatusInternalServerError, err)
+		}
+		fmt.Fprintf(w, "event: next\ndata: %s\n\n", payload)
+		ctrl.Flush()
+	}
+	fmt.Fprint(w, "event: complete\ndata: {}\n\n")
+	ctrl.Flush()
+	return nil
+}
+
+// isSubscription reports whether a request is a subscription, by operation or
+// by the client's Accept header.
+func isSubscription(r *http.Request, query string) bool {
+	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		return true
+	}
+	return strings.HasPrefix(strings.TrimSpace(query), "subscription")
+}
+
+// hasuraClaims collects the X-Hasura-* headers a fronting auth handler sets.
+func hasuraClaims(r *http.Request) map[string]any {
+	out := map[string]any{}
+	for name, vals := range r.Header {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "x-hasura-") && len(vals) > 0 {
+			out[lower] = vals[0]
+		}
+	}
+	return out
+}
+
+// schemaOf splits `schema.table` into the schema half.
+func schemaOf(table string) string {
+	if i := strings.IndexByte(table, '.'); i >= 0 {
+		return table[:i]
+	}
+	return table
+}
+
+var (
+	_ caddy.Provisioner           = (*GraphQL)(nil)
+	_ caddyhttp.MiddlewareHandler = (*GraphQL)(nil)
+	_ caddyfile.Unmarshaler       = (*GraphQL)(nil)
+)
