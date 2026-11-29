@@ -21,10 +21,6 @@ RUN case "${TARGETARCH}" in \
 # ---------------------------------------------------------------------------
 WORKDIR /src
 
-# The replace directive points at ../caddy-relay, so the sibling module has to
-# be in the image at that path before any module command runs.
-COPY caddy-relay /caddy-relay
-
 # cache the module downloads separately from the source
 COPY caddy-graphql/go.mod caddy-graphql/go.sum ./
 RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
@@ -43,7 +39,6 @@ RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
     --with github.com/frinknet/caddy-sqlite \
     --with github.com/frinknet/caddy-graphql \
     --replace github.com/frinknet/caddy-graphql=/src \
-    --replace github.com/frinknet/caddy-relay=/caddy-relay \
     --output /out/caddy
 
 # collect the licenses of caddy and every plugin linked into the binary
