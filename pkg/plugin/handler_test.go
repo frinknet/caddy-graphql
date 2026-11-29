@@ -101,3 +101,96 @@ func TestSchemaOf(t *testing.T) {
 }
 
 var _ = graphql.Expose{}
+
+func TestParseAction(t *testing.T) {
+	m, err := parse(t, `graphql {
+		database main
+		expose app.notes
+		action note query "query note($id: Int!) { app_notes(where: {id: {_eq: $id}}) { id } }" {
+			roles user
+		}
+		action publish mutation "mutation publish($body: String!) { insert_app_notes_one(object: {body: $body}) { id } }"
+	}`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(m.Actions) != 2 {
+		t.Fatalf("actions = %+v", m.Actions)
+	}
+	note := m.Actions[0]
+	if note.Name != "note" || !note.Query || note.Mutation || len(note.Roles) != 1 || note.Roles[0] != "user" {
+		t.Fatalf("note = %+v", note)
+	}
+	publish := m.Actions[1]
+	if publish.Name != "publish" || !publish.Mutation || publish.Query || len(publish.Roles) != 0 {
+		t.Fatalf("publish = %+v", publish)
+	}
+}
+
+func TestParseRejectsBadAction(t *testing.T) {
+	cases := []struct{ name, body, want string }{
+		{"no kind", "graphql {\n\t\texpose app.notes\n\t\taction a\n\t}", "argument"},
+		{"bad kind", "graphql {\n\t\texpose app.notes\n\t\taction a nope \"{ x }\"\n\t}", "must be query or mutation"},
+		{"no body", "graphql {\n\t\texpose app.notes\n\t\taction a query\n\t}", "argument"},
+		{"unknown option", "graphql {\n\t\texpose app.notes\n\t\taction a query \"{ x }\" {\n\t\t\tnope\n\t\t}\n\t}", "unknown action option"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := parse(t, c.body); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestParseDatabasesMergesSources(t *testing.T) {
+	m, err := parse(t, `graphql {
+		databases sqlite:main sqlite:other
+		expose app.notes
+	}`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(m.Sources) != 2 {
+		t.Fatalf("sources = %+v", m.Sources)
+	}
+	if m.Sources[0].Backend != "sqlite" || m.Sources[0].Database != "main" {
+		t.Fatalf("source 0 = %+v", m.Sources[0])
+	}
+	if m.Sources[1].Backend != "sqlite" || m.Sources[1].Database != "other" {
+		t.Fatalf("source 1 = %+v", m.Sources[1])
+	}
+}
+
+func TestParseBackendBlockMergesSources(t *testing.T) {
+	m, err := parse(t, `graphql {
+		backend sqlite { database main }
+		backend pgsql  { database analytics }
+		expose app.notes
+	}`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(m.Sources) != 2 {
+		t.Fatalf("sources = %+v", m.Sources)
+	}
+	if m.Sources[1].Backend != "pgsql" || m.Sources[1].Database != "analytics" {
+		t.Fatalf("source 1 = %+v", m.Sources[1])
+	}
+}
+
+func TestParseRejectsBadDatabases(t *testing.T) {
+	cases := []struct{ name, body, want string }{
+		{"no args", "graphql {\n\t\tdatabases\n\t\texpose app.notes\n\t}", "argument"},
+		{"no colon", "graphql {\n\t\tdatabases sqlite\n\t\texpose app.notes\n\t}", "must be backend:database"},
+		{"empty database", "graphql {\n\t\tdatabases sqlite:\n\t\texpose app.notes\n\t}", "must be backend:database"},
+		{"unknown backend option", "graphql {\n\t\tbackend sqlite { nope x }\n\t\texpose app.notes\n\t}", "unknown backend option"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := parse(t, c.body); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+}

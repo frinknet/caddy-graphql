@@ -21,12 +21,16 @@ RUN case "${TARGETARCH}" in \
 # ---------------------------------------------------------------------------
 WORKDIR /src
 
+# The replace directive points at ../caddy-relay, so the sibling module has to
+# be in the image at that path before any module command runs.
+COPY caddy-relay /caddy-relay
+
 # cache the module downloads separately from the source
-COPY go.mod go.sum ./
+COPY caddy-graphql/go.mod caddy-graphql/go.sum ./
 RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
     go mod download
 
-COPY . .
+COPY caddy-graphql . .
 
 # pick up any newly uncommented imports
 RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
@@ -37,8 +41,9 @@ RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=linux \
     xcaddy build \
     --with github.com/frinknet/caddy-sqlite \
-    --with github.com/frinknet/caddy-sqlite \
+    --with github.com/frinknet/caddy-graphql \
     --replace github.com/frinknet/caddy-graphql=/src \
+    --replace github.com/frinknet/caddy-relay=/caddy-relay \
     --output /out/caddy
 
 # collect the licenses of caddy and every plugin linked into the binary
@@ -76,7 +81,7 @@ COPY --from=build /etc/ssl/certs           /etc/ssl/certs
 COPY --from=build /usr/share/zoneinfo      /usr/share/zoneinfo
 COPY --from=build /out/caddy               /bin/caddy
 COPY --from=build /out/toybox              /bin/toybox
-COPY              www                      /srv/www
+COPY              caddy-graphql/www       /srv/www
 
 # populate toybox
 RUN ["/bin/toybox", "sh", "-c", "cd /bin && for i in $(./toybox); do if [ \"$i\" != toybox ]; then ./toybox ln -s toybox \"$i\"; fi; done && test -L /bin/sh && test -L /bin/ls"]

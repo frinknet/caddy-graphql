@@ -93,7 +93,10 @@ func (c *Compiler) innerSelect(t *Table, sel *SelectionSet, opts CompileOptions)
 	changed := false
 
 	if opts.Where != nil {
-		cond, _ := c.renderWhere(t, opts.Where, opts)
+		cond, _, err := c.renderWhere(t, opts.Where, opts)
+		if err != nil {
+			return "", false, err
+		}
 		if cond != "" {
 			inner += " WHERE " + cond
 			changed = true
@@ -195,10 +198,11 @@ func (c *Compiler) columns(t *Table, alias string, sel *SelectionSet, opts Compi
 				return nil, fmt.Errorf("graphql: %s has no field %q", t.Qualified(), f.Name)
 			}
 			// A relationship that crosses backends cannot be a correlated
-			// subquery; the resolver stitches it per row. Skip it here.
+			// subquery, and the schema leaves it out entirely, so a query
+			// naming one is a plain unknown-field error.
 			if target := c.tables[strings.ToLower(rel.Table)]; target != nil &&
 				target.BackendKey != "" && t.BackendKey != "" && target.BackendKey != t.BackendKey {
-				continue
+				return nil, fmt.Errorf("graphql: %s has no field %q", t.Qualified(), f.Name)
 			}
 			sub, err := c.relationSQL(rel, t, alias, f, opts)
 			if err != nil {
@@ -212,8 +216,11 @@ func (c *Compiler) columns(t *Table, alias string, sel *SelectionSet, opts Compi
 
 // renderWhere renders a where map, turning a key that names a relationship into
 // an EXISTS subquery so a parent can be filtered by its related rows. Column
-// and logical operators are handled by the shared renderWhere.
-func (c *Compiler) renderWhere(t *Table, where map[string]any, opts CompileOptions) (string, []any) {
+// and logical operators are handled by the shared renderWhere. err is set when
+// the filter names a relationship that crosses backends: such a link has no
+// correlated subquery and is not in the schema, so it is a bad filter rather
+// than a silently ignored one.
+func (c *Compiler) renderWhere(t *Table, where map[string]any, opts CompileOptions) (string, []any, error) {
 	d := c.dialect
 	qi := d.QuoteIdent
 	var relParts []string
@@ -230,9 +237,12 @@ func (c *Compiler) renderWhere(t *Table, where map[string]any, opts CompileOptio
 			continue
 		}
 		target := c.tables[strings.ToLower(rel.Table)]
-		if target == nil || target.BackendKey != t.BackendKey {
+		if target == nil {
 			colWhere[key] = v
 			continue
+		}
+		if target.BackendKey != t.BackendKey {
+			return "", nil, fmt.Errorf("graphql: %s cannot be filtered by %q across backends", t.Qualified(), key)
 		}
 		sub, _ := renderWhere(d, qi, asMap(v), opts.Claims, opts.Args)
 		join := c.mappingCondition(qi, "r", qi(t.Name), rel.Mapping)
@@ -243,7 +253,7 @@ func (c *Compiler) renderWhere(t *Table, where map[string]any, opts CompileOptio
 	if cond != "" {
 		parts = append(parts, cond)
 	}
-	return strings.Join(parts, " AND "), args
+	return strings.Join(parts, " AND "), args, nil
 }
 
 func condAnd(sub string) string {

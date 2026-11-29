@@ -5,7 +5,7 @@ set -eu
 
 TMP=$(mktemp -d /tmp/caddy-gql-e2e-XXXXXX)
 PORT=9097
-SLUG=$(sed -n '1s/^[^:]*: //p' ./gql/NOTICE)
+SLUG=$(sed -n '1s/^[^:]*: //p' ./NOTICE)
 IMAGE="${E2E_IMAGE:-${SLUG}:test}"
 NAME="caddygql-e2e"
 PASS=0
@@ -17,15 +17,29 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$TMP/migrations" "$TMP/policy"
+mkdir -p "$TMP/migrations" "$TMP/migrations2" "$TMP/policy"
 cat > "$TMP/migrations/0001_init.sql" << 'SQL'
 CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS secrets (id INTEGER PRIMARY KEY, body TEXT);
+SQL
+# A second database on its own cluster and its own file, so a merged endpoint
+# has two pools to route between.
+cat > "$TMP/migrations2/0001_init.sql" << 'SQL'
+CREATE TABLE IF NOT EXISTS authors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
 SQL
 cat > "$TMP/policy/notes.yaml" << 'YAML'
 role:
   user:
     select: [id, body]
+YAML
+# A relationship that crosses clusters: it must not reach the schema.
+cat > "$TMP/policy/authors.yaml" << 'YAML'
+relationships:
+  notes:
+    table: app.notes
+    mapping:
+      id: id
+    many: true
 YAML
 
 cat > "$TMP/Caddyfile" << 'CADDY'
@@ -35,6 +49,11 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 		database main {
 			attach app /data/app.db {
 				migrate /data/migrations
+			}
+		}
+		database other {
+			attach shop /data/shop.db {
+				migrate /data/migrations2
 			}
 		}
 	}
@@ -65,6 +84,22 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 			policy   /data/policy
 			expose app.notes {
 				reads user
+			}
+			action note query "query note($id: Int!) { app_notes(where: {id: {_eq: $id}}) { id body } }"
+		}
+	}
+
+	# Two clusters merged into one schema: every root field routes to the pool
+	# it came from, and a relationship that crosses pools is not in the schema.
+	handle /graphql-merged {
+		graphql {
+			databases sqlite:main sqlite:other
+			policy   /data/policy
+			expose app.notes {
+				writes
+			}
+			expose shop.authors {
+				writes
 			}
 		}
 	}
@@ -133,9 +168,54 @@ check "a role with no reads is forbidden" '403' "$RESP"
 RESP=$(curl -sf -X POST -H 'X-Hasura-Role: user' -d '{"query":"{ app_notes { id body } }"}' "http://127.0.0.1:$PORT/graphql-role")
 check "the configured role reads" '"body"' "$RESP"
 
+RESP=$(curl -sf -X POST -H 'X-Hasura-Role: user' -d '{"query":"{ note(id: 1) { id body } }"}' "http://127.0.0.1:$PORT/graphql-role")
+check "an action runs its stored body" '"body"' "$RESP"
+
+RESP=$(curl -sf -X POST -H 'X-Hasura-Role: user' -d '{"query":"{ __type(name: \"Query\") { fields { name } } }"}' "http://127.0.0.1:$PORT/graphql-role")
+if echo "$RESP" | grep -q '"note"'; then
+	echo "  PASS: the action is a query field"
+	PASS=$((PASS + 1))
+else
+	echo "  FAIL: the action is missing from the query root"
+	echo "    got: $RESP"
+	FAIL=$((FAIL + 1))
+fi
+
 RESP=$(curl -sS -N -X POST -H 'X-Hasura-Role: user' -H 'Accept: text/event-stream' \
 	-d '{"query":"subscription { app_notes { id } }"}' --max-time 2 "http://127.0.0.1:$PORT/graphql-role" 2>/dev/null || true)
 check "subscription streams an SSE frame" 'event: next' "$RESP"
+
+echo ""
+echo "=== Merged backends ==="
+
+RESP=$(curl -sf -X POST -d '{"query":"mutation { insert_app_notes_one(object: {body: \"from-app\"}) { id body } }"}' "http://127.0.0.1:$PORT/graphql-merged")
+check "a write lands in the first cluster" '"from-app"' "$RESP"
+
+RESP=$(curl -sf -X POST -d '{"query":"mutation { insert_shop_authors_one(object: {name: \"from-shop\"}) { id name } }"}' "http://127.0.0.1:$PORT/graphql-merged")
+check "a write lands in the second cluster" '"from-shop"' "$RESP"
+
+RESP=$(curl -sf -X POST -d '{"query":"{ app_notes { id body } shop_authors { id name } }"}' "http://127.0.0.1:$PORT/graphql-merged")
+check "one query reads both clusters" '"from-shop"' "$RESP"
+if echo "$RESP" | grep -q '"from-app"'; then
+	echo "  PASS: one query reads the first cluster too"
+	PASS=$((PASS + 1))
+else
+	echo "  FAIL: the first cluster is missing from a merged query"
+	echo "    got: $RESP"
+	FAIL=$((FAIL + 1))
+fi
+
+RESP=$(curl -sf -X POST -d '{"query":"{ __type(name: \"ShopAuthors\") { fields { name } } }"}' "http://127.0.0.1:$PORT/graphql-merged")
+if echo "$RESP" | grep -q '"notes"'; then
+	echo "  FAIL: a cross-cluster relationship reached the schema"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: a cross-cluster relationship is not a field"
+	PASS=$((PASS + 1))
+fi
+
+RESP=$(curl -sf -X POST -d '{"query":"{ shop_authors(where: {notes: {body: {_eq: \"x\"}}}) { id } }"}' "http://127.0.0.1:$PORT/graphql-merged")
+check "a cross-cluster filter is rejected" 'Unknown field' "$RESP"
 
 echo ""
 echo "=========================================="

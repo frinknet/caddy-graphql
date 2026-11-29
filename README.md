@@ -58,8 +58,31 @@ example.com {
 ```
 
 Relationships are compiled into a single statement, so a relationship must stay
-within one backend; cross-backend links are omitted from the schema rather than
-emitted as unresolvable fields.
+within one backend. A link that crosses backends is left out of the schema: the
+field is not emitted and the name is not accepted as a filter, rather than
+producing a field that errors at run time. Cross-backend data is read by
+querying each root field on its own backend.
+
+Two SQLite clusters merge the same way, each on its own file:
+
+```caddyfile
+{
+	sqlite {
+		database main  { attach app  /var/lib/caddy/app.db  { migrate /srv/www/migrations } }
+		database other { attach shop /var/lib/caddy/shop.db { migrate /srv/www/migrations2 } }
+	}
+}
+
+example.com {
+	handle /graphql {
+		graphql {
+			databases sqlite:main sqlite:other
+			expose app.notes  { writes }
+			expose shop.authors { writes }
+		}
+	}
+}
+```
 
 ## Scope
 
@@ -123,6 +146,7 @@ example.com {
 | `role <placeholder>` | resolves to the caller's role. Defaults to `anonymous`. |
 | `policy <dir>` | directory of per-table policy files. Optional. |
 | `expose <schema.table>` | a table to expose. Repeatable. |
+| `action <name> <query\|mutation> "<body>"` | a stored operation. Repeatable. |
 
 ### `expose`
 
@@ -135,6 +159,29 @@ A bare `expose app.tags` is **read-only** for every role. Naming `writes` opens
 the table for insert, update and delete. In both keys an empty list means every
 role, so `writes` with no roles is writes for everyone, and `reads` with no
 roles is reads for everyone.
+
+### `action`
+
+| Key | Meaning |
+|---|---|
+| `roles <role...>` | roles that may call the action. Empty means every role. |
+
+An action is a stored GraphQL operation. Its variables become the action's
+arguments and its single root field becomes the action's return type, so the
+action returns whatever that root field returns.
+
+```caddyfile
+action note query "query note($id: Int!) {
+    app_notes(where: {id: {_eq: $id}}) { id body }
+}"
+```
+
+The body is parsed and validated at provision against the schema of the role
+the action names, so a typo fails `caddy validate`. At run time it executes
+through **the caller's** schema with the caller's claims, so an action can never
+reach a table or column the role cannot already reach. An action whose body
+names a root field the caller's role cannot see is left out of that role's
+schema entirely.
 
 ## Policy
 
@@ -217,16 +264,19 @@ subscription {
   says.
 - `where` is one comparison per column, flat: `_eq`, `_neq`, `_gt`, `_gte`,
   `_lt`, `_lte`, `_like`, `_in`.
+- An action is called like any root field: `{ note(id: 1) { id body } }`.
 
 ## Build
 
-This module is nested in the caddy-sqlite repository and replaces it with the
-parent directory, so both build from the repository root:
+This module is a repository of its own, but the `replace` directive points at
+`../caddy-relay`, so both the tests and the image build need the parent
+directory: `build.sh` builds with the parent as the context and copies both
+modules in.
 
 ```sh
-sh gql/test/unit.sh    # gofmt, vet, unit tests
-sh gql/build.sh        # image caddy-graphql:test
-sh gql/test/e2e.sh     # end-to-end against that image
+sh test/unit.sh          # gofmt, vet, unit tests
+sh build.sh              # image caddy-graphql:test
+sh test/e2e.sh           # end-to-end against that image
 ```
 
 ## Known caveats

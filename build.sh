@@ -92,5 +92,7 @@ sed -i -e "s|${REPOFROM}|${SLUG}|g" ./go.mod
 if [ "$INIT" -eq 0 ]; then
   docker rmi "${REPOSLUG}" 2>/dev/null || true
   docker rmi "${SLUG}" 2>/dev/null || true
-  docker build -t "${SLUG}:test" .
+  # The build context is the parent directory: the replace directive points at
+  # ../caddy-relay, and the Dockerfile copies both modules into the image.
+  docker build -t "${SLUG}:test" -f "$(pwd)/Dockerfile" ..
 fi

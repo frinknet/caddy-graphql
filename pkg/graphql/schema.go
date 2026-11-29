@@ -13,6 +13,7 @@ import (
 
 	"github.com/graphql-go/graphql"
 	"github.com/graphql-go/graphql/language/ast"
+	"github.com/graphql-go/graphql/language/parser"
 )
 
 // BatchResult is the outcome of one write, backend-agnostic. A backend adapts
@@ -39,6 +40,19 @@ type Runtime interface {
 type Backend interface {
 	Dialect() Dialect
 	Runtime() Runtime
+}
+
+// Action is one stored GraphQL operation named in the Caddyfile. Its variables
+// become the action field's arguments and the operation's root field type
+// becomes the field's type, so the action returns whatever that root field
+// returns. The body runs through the same schema with the caller's claims, so
+// an action can never reach a table or column the role cannot already reach.
+type Action struct {
+	Name      string
+	Query     bool
+	Mutation  bool
+	Operation string
+	Roles     []string
 }
 
 // RemoteSource is a stitched remote GraphQL schema: its root query fields are
@@ -90,9 +104,14 @@ type Engine struct {
 	Policies map[string]*TablePolicy
 	Exposes  []Expose
 	Remotes  []RemoteSource
+	Actions  []Action
 
 	mu      sync.Mutex
 	schemas map[string]graphql.Schema
+
+	// actionDocs holds each action's parsed document, keyed by action name.
+	// Built once in prepare, read by every role's schema build.
+	actionDocs map[string]*actionDoc
 
 	// Per-build caches so a table's Where/Order input type is one instance
 	// within a role's schema (graphql-go requires unique type names).
@@ -116,7 +135,10 @@ func (e *Engine) defaultBackend() Backend {
 	return backend{d: e.dialect(), r: e.Runtime}
 }
 
-// backendFor returns the backend a table's statements run through.
+// backendFor returns the backend a table's statements run through. A table
+// carries the backend it was introspected from; a table with none of its own
+// belongs to the engine's default one, which is what a single-backend engine
+// and every test are.
 func (e *Engine) backendFor(t *Table) Backend {
 	if t != nil && t.Backend != nil {
 		return t.Backend
@@ -155,6 +177,313 @@ func (e *Engine) Schema(role string) (graphql.Schema, error) {
 	return s, nil
 }
 
+// Prepare parses and validates every declared action once. A typo in a stored
+// operation therefore fails `caddy validate` rather than the first request. It
+// is idempotent.
+func (e *Engine) Prepare() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.prepare()
+}
+
+// prepare is Prepare with the lock held. build calls it so the probe schema it
+// validates action bodies against is itself complete.
+func (e *Engine) prepare() error {
+	if e.actionDocs != nil {
+		return nil
+	}
+	e.actionDocs = map[string]*actionDoc{}
+	if len(e.Actions) == 0 {
+		return nil
+	}
+	// Every role an action names, plus the unfiltered probe role, so a body is
+	// checked against the schema it will actually run in.
+	roles := []string{""}
+	for _, a := range e.Actions {
+		roles = append(roles, a.Roles...)
+	}
+	// A probe is built with the in-flight marker set so it does not re-enter
+	// prepare, and it carries no action fields: an action whose body names
+	// another action would otherwise recurse. The probe's types are throwaway,
+	// so buildSchema gives each one a private type cache.
+	probes := map[string]graphql.Schema{}
+	for _, role := range roles {
+		if _, seen := probes[role]; seen {
+			continue
+		}
+		s, err := e.buildSchema(role, true)
+		if err != nil {
+			return err
+		}
+		probes[role] = s
+	}
+	docs := map[string]*actionDoc{}
+	for _, a := range e.Actions {
+		probe := probes[""]
+		if len(a.Roles) > 0 {
+			probe = probes[a.Roles[0]]
+		}
+		doc, err := e.prepareAction(probe, a)
+		if err != nil {
+			return fmt.Errorf("graphql: action %s: %w", a.Name, err)
+		}
+		docs[a.Name] = doc
+	}
+	e.actionDocs = docs
+	return nil
+}
+
+// actionDoc is one action's stored operation, parsed and validated once. The
+// root field is not kept: its type belongs to the throwaway probe schema, and a
+// live schema may not reuse another schema's type instances. The action's type
+// is recovered from the role's own schema at build time, by name.
+type actionDoc struct {
+	op   *ast.OperationDefinition
+	root string
+	args graphql.FieldConfigArgument
+	// defaults are the argument values fixed when the operation was stored:
+	// every root-field argument the operation passes a literal to. A variable
+	// is absent, so it stays caller-supplied.
+	defaults map[string]any
+}
+
+// prepareAction parses one stored operation and validates it against the probe
+// schema, so a bad body fails at provision. The operation must have exactly one
+// root field: that field's type is the action's type.
+func (e *Engine) prepareAction(probe graphql.Schema, a Action) (*actionDoc, error) {
+	doc, err := parser.Parse(parser.ParseParams{Source: a.Operation})
+	if err != nil {
+		return nil, err
+	}
+	var op *ast.OperationDefinition
+	for _, def := range doc.Definitions {
+		if o, ok := def.(*ast.OperationDefinition); ok {
+			if op != nil {
+				return nil, fmt.Errorf("operation must hold exactly one definition")
+			}
+			op = o
+		}
+	}
+	if op == nil {
+		return nil, fmt.Errorf("operation has no operation definition")
+	}
+	if vr := graphql.ValidateDocument(&probe, doc, graphql.SpecifiedRules); len(vr.Errors) > 0 {
+		return nil, vr.Errors[0]
+	}
+	if op.SelectionSet == nil || len(op.SelectionSet.Selections) != 1 {
+		return nil, fmt.Errorf("operation must select exactly one root field")
+	}
+	root, ok := op.SelectionSet.Selections[0].(*ast.Field)
+	if !ok {
+		return nil, fmt.Errorf("operation must select exactly one root field")
+	}
+	var parent graphql.Type = probe.QueryType()
+	if op.Operation == ast.OperationTypeMutation {
+		parent = probe.MutationType()
+	}
+	if parent == nil {
+		return nil, fmt.Errorf("mutation root is not available to this role")
+	}
+	field := parent.(*graphql.Object).Fields()[root.Name.Value]
+	if field == nil {
+		return nil, fmt.Errorf("unknown root field %q", root.Name.Value)
+	}
+	args, err := actionArgs(probe, field, op.VariableDefinitions)
+	if err != nil {
+		return nil, err
+	}
+	return &actionDoc{op: op, root: root.Name.Value, args: args, defaults: actionDefaults(field, root)}, nil
+}
+
+// actionArgs builds the action field's argument list from the operation's
+// variable definitions. A variable takes the type of the root field argument it
+// is passed to, so the caller's value arrives already coerced into the shape
+// the root field expects instead of a raw map.
+func actionArgs(probe graphql.Schema, field *graphql.FieldDefinition, vars []*ast.VariableDefinition) (graphql.FieldConfigArgument, error) {
+	byName := map[string]*graphql.Argument{}
+	for _, arg := range field.Args {
+		byName[arg.Name()] = arg
+	}
+	out := graphql.FieldConfigArgument{}
+	for _, v := range vars {
+		if v == nil || v.Variable == nil || v.Variable.Name == nil {
+			continue
+		}
+		name := v.Variable.Name.Value
+		if target, ok := byName[name]; ok {
+			out[name] = &graphql.ArgumentConfig{Type: target.Type}
+			continue
+		}
+		// A variable the root field does not take is used further in, where the
+		// operation's own variable values resolve it.
+		t, err := InputFromAST(probe, v.Type)
+		if err != nil {
+			return nil, err
+		}
+		out[name] = &graphql.ArgumentConfig{Type: t}
+	}
+	return out, nil
+}
+
+// actionDefaults collects the root-field arguments the operation fixes with a
+// literal. They are bound into the stored body at run time, so the caller only
+// supplies the variables.
+func actionDefaults(field *graphql.FieldDefinition, root *ast.Field) map[string]any {
+	if len(root.Arguments) == 0 {
+		return nil
+	}
+	out := map[string]any{}
+	for _, a := range root.Arguments {
+		if a.Name == nil {
+			continue
+		}
+		if _, isVar := a.Value.(*ast.Variable); isVar {
+			continue
+		}
+		var def *graphql.Argument
+		for _, arg := range field.Args {
+			if arg.Name() == a.Name.Value {
+				def = arg
+				break
+			}
+		}
+		if def == nil {
+			continue
+		}
+		out[a.Name.Value] = ValueFromAST(a.Value, def.Type)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// actionField builds one action's root field. Its type is the type the role's
+// own schema gives the operation's root field, looked up by name: reusing the
+// probe's instance would put two types of one name in the schema. A root field
+// the role cannot see is an error, and the action is left out of that role's
+// schema.
+func (e *Engine) actionField(role string, a Action, doc *actionDoc, queryFields, mutFields graphql.Fields) (*graphql.Field, error) {
+	fields := queryFields
+	if a.Mutation {
+		fields = mutFields
+	}
+	src := fields[doc.root]
+	if src == nil || src.Type == nil {
+		return nil, fmt.Errorf("graphql: action %s: root field %q is not available to role %q", a.Name, doc.root, role)
+	}
+	return &graphql.Field{
+		Type:      src.Type,
+		Args:      doc.args,
+		Resolve:   e.actionResolver(a, doc),
+		Subscribe: e.actionSubscribe(a, doc),
+	}, nil
+}
+
+// actionResolver runs the stored operation through the schema of the role the
+// request resolved to, not the role the action was declared for. Because it is
+// that role's own schema, an action can reach nothing the caller cannot already
+// reach. The action's arguments ride in as the operation's variables, with the
+// arguments the body fixed by literal layered underneath.
+func (e *Engine) actionResolver(a Action, doc *actionDoc) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		if p.Context == nil {
+			p.Context = context.Background()
+		}
+		role, _ := claims(p.Context)["x-hasura-role"].(string)
+		schema, err := e.Schema(role)
+		if err != nil {
+			return nil, err
+		}
+		vars := map[string]any{}
+		for k, v := range doc.defaults {
+			vars[k] = v
+		}
+		for k, v := range p.Args {
+			if v != nil {
+				vars[k] = v
+			}
+		}
+		res := gqlDo(schema, a.Operation, vars, p.Context)
+		if len(res.Errors) > 0 {
+			return nil, res.Errors[0]
+		}
+		data, _ := res.Data.(map[string]any)
+		if data == nil {
+			return nil, nil
+		}
+		return data[rootFieldName(doc)], nil
+	}
+}
+
+// actionSubscribe serves an action as a subscription when its operation is a
+// query: the stored body is re-run whenever the generation moves.
+func (e *Engine) actionSubscribe(a Action, doc *actionDoc) graphql.FieldResolveFn {
+	return func(p graphql.ResolveParams) (any, error) {
+		if p.Context == nil {
+			p.Context = context.Background()
+		}
+		out := make(chan any, 1)
+		run := e.actionResolver(a, doc)
+		rt := e.Runtime
+		var gen func(string) uint64
+		if rt != nil {
+			gen = rt.GenFor
+		}
+		go func() {
+			defer close(out)
+			if v, err := run(p); err == nil {
+				out <- v
+			}
+			var last uint64
+			if gen != nil {
+				last = gen("")
+			}
+			for {
+				select {
+				case <-p.Context.Done():
+					return
+				case <-timeAfter(pollInterval):
+				}
+				if gen == nil {
+					return
+				}
+				next := gen("")
+				if next == last {
+					continue
+				}
+				last = next
+				if v, err := run(p); err == nil {
+					out <- v
+				}
+			}
+		}()
+		return out, nil
+	}
+}
+
+// rootFieldName names the single root field an action's operation selects.
+func rootFieldName(doc *actionDoc) string {
+	if doc == nil || doc.op == nil || doc.op.SelectionSet == nil {
+		return ""
+	}
+	if f, ok := doc.op.SelectionSet.Selections[0].(*ast.Field); ok {
+		return f.Name.Value
+	}
+	return ""
+}
+
+// gqlDo is the executor entry point, indirected so the engine file keeps a
+// single import for it.
+func gqlDo(schema graphql.Schema, query string, vars map[string]any, ctx context.Context) *graphql.Result {
+	return graphql.Do(graphql.Params{
+		Schema:         schema,
+		RequestString:  query,
+		VariableValues: vars,
+		Context:        ctx,
+	})
+}
+
 // policyOrFull treats a missing policy file as full access, so a table with no
 // file is not silently invisible.
 func policyOrFull(p *TablePolicy) *TablePolicy {
@@ -188,34 +517,36 @@ func (e *Engine) Known(role string) bool {
 
 // canRead reports whether a role may read a table.
 func (e *Engine) canRead(role, table string) bool {
-	for _, x := range e.Exposes {
-		if !strings.EqualFold(x.Table, table) {
-			continue
-		}
-		// No roles listed means every role.
-		if len(x.Reads) == 0 {
-			return true
-		}
-		for _, r := range x.Reads {
-			if r == role {
-				return true
-			}
-		}
-	}
-	return false
+	return e.roleAllowed(role, table, false)
 }
 
 // canWrite reports whether a role may write a table.
 func (e *Engine) canWrite(role, table string) bool {
+	return e.roleAllowed(role, table, true)
+}
+
+// roleAllowed answers the shared question behind canRead and canWrite. An
+// empty role is the unfiltered probe an action body is validated against: it
+// sees every table, so a stored operation is checked once against the whole
+// schema rather than against whichever role happens to be named first.
+func (e *Engine) roleAllowed(role, table string, write bool) bool {
 	for _, x := range e.Exposes {
-		if !strings.EqualFold(x.Table, table) || !x.HasWrites {
+		if !strings.EqualFold(x.Table, table) {
 			continue
 		}
-		// No roles listed means every role.
-		if len(x.Writes) == 0 {
+		// No roles listed means every role, and the unfiltered probe role is
+		// every role by definition.
+		roles := x.Reads
+		if write {
+			if !x.HasWrites {
+				continue
+			}
+			roles = x.Writes
+		}
+		if role == "" || len(roles) == 0 {
 			return true
 		}
-		for _, r := range x.Writes {
+		for _, r := range roles {
 			if r == role {
 				return true
 			}
@@ -225,6 +556,13 @@ func (e *Engine) canWrite(role, table string) bool {
 }
 
 func (e *Engine) build(role string) (graphql.Schema, error) {
+	return e.buildSchema(role, false)
+}
+
+// buildSchema builds one role's schema. building marks a probe: a schema built
+// only to validate stored operations against, which neither prepares actions
+// nor carries action fields of its own.
+func (e *Engine) buildSchema(role string, building bool) (graphql.Schema, error) {
 	e.whereCache = map[string]*graphql.InputObject{}
 	e.orderCache = map[string]*graphql.InputObject{}
 	e.setCache = map[string]*graphql.InputObject{}
@@ -293,6 +631,37 @@ func (e *Engine) build(role string) (graphql.Schema, error) {
 			}
 		}
 	}
+	// Stored operations are validated against a complete schema, so build the
+	// probes once here. building marks such a probe, which must not prepare
+	// again.
+	if !building {
+		if err := e.prepare(); err != nil {
+			return graphql.Schema{}, err
+		}
+	}
+	// Stored operations: an action field returns whatever the operation's root
+	// field returns, and runs with the caller's claims. A probe is never handed
+	// out, so only a real role's schema carries action fields.
+	if !building {
+		for _, a := range e.Actions {
+			doc, ok := e.actionDocs[a.Name]
+			if !ok {
+				continue
+			}
+			f, err := e.actionField(role, a, doc, queryFields, mutFields)
+			if err != nil {
+				// The body names a root field this role cannot see, so the
+				// action is not part of the role's schema.
+				continue
+			}
+			if a.Mutation {
+				mutFields[a.Name] = f
+				continue
+			}
+			queryFields[a.Name] = f
+			subFields[a.Name] = f
+		}
+	}
 	if len(queryFields) == 0 {
 		// GraphQL requires a non-empty query root.
 		queryFields["_empty"] = &graphql.Field{Type: graphql.String}
@@ -333,6 +702,14 @@ func (e *Engine) buildObject(t *Table, pol *TablePolicy, role string, objects ma
 			for _, rel := range e.relations(t, pol) {
 				target, ok := e.Tables[strings.ToLower(rel.Table)]
 				if !ok {
+					continue
+				}
+				// A relationship is compiled into the parent's single
+				// statement, so it must stay inside one backend. A link that
+				// crosses backends cannot be a correlated subquery and cannot
+				// be stitched per row without a join engine, so it is left out
+				// of the schema rather than emitted as a field that errors.
+				if !e.sameBackend(t, target) {
 					continue
 				}
 				child := e.buildObject(target, e.Policies[strings.ToLower(rel.Table)], role, objects)
@@ -652,10 +1029,12 @@ func (e *Engine) whereInput(t *Table, rp *Role) *graphql.InputObject {
 	where.AddFieldConfig("_and", &graphql.InputObjectFieldConfig{Type: graphql.NewList(where)})
 	where.AddFieldConfig("_or", &graphql.InputObjectFieldConfig{Type: graphql.NewList(where)})
 	where.AddFieldConfig("_not", &graphql.InputObjectFieldConfig{Type: where})
-	// A relationship name filters the parent by its related rows.
+	// A relationship name filters the parent by its related rows. A link that
+	// crosses backends has no correlated subquery behind it, so it is not a
+	// filter either.
 	for _, rel := range e.relations(t, nil) {
 		target := e.Tables[strings.ToLower(rel.Table)]
-		if target == nil {
+		if target == nil || !e.sameBackend(t, target) {
 			continue
 		}
 		where.AddFieldConfig(rel.Name, &graphql.InputObjectFieldConfig{Type: e.whereInput(target, &Role{})})
@@ -826,80 +1205,8 @@ func (e *Engine) selectResolver(t *Table, pol *TablePolicy, role string) graphql
 		if err != nil {
 			return nil, err
 		}
-		if err := e.fillCrossBackend(p.Context, t, pol, sel, out, claims(p.Context)); err != nil {
-			return nil, err
-		}
 		return out, nil
 	}
-}
-
-// fillCrossBackend resolves relationship fields whose target lives on another
-// backend. The compiler left them out of the single statement; here each row is
-// stitched by querying the child backend with the mapping bound to the row's
-// own values.
-func (e *Engine) fillCrossBackend(ctx context.Context, t *Table, pol *TablePolicy, sel *SelectionSet, out any, claims map[string]any) error {
-	list, _ := out.([]any)
-	if len(list) == 0 || sel == nil {
-		return nil
-	}
-	for _, f := range sel.Fields {
-		if f.Select == nil {
-			continue
-		}
-		rel, ok := e.relationFor(pol, t, f.Name)
-		if !ok {
-			continue
-		}
-		target := e.Tables[strings.ToLower(rel.Table)]
-		if target == nil || e.sameBackend(t, target) {
-			continue
-		}
-		cb := e.backendFor(target)
-		for _, item := range list {
-			row, _ := item.(map[string]any)
-			if row == nil {
-				continue
-			}
-			where := map[string]any{}
-			for local, remote := range rel.Mapping {
-				where[remote] = row[local]
-			}
-			var args []any
-			childSQL, err := CompileSelect(f.Select, CompileOptions{
-				Table: target, Dialect: cb.Dialect(), Where: where, Claims: claims, Args: &args,
-			}, e.Tables)
-			if err != nil {
-				return err
-			}
-			crows, err := cb.Runtime().Query(ctx, childSQL, args)
-			if err != nil {
-				return err
-			}
-			child, err := decodeRows(cb.Dialect(), crows)
-			if err != nil {
-				return err
-			}
-			if rel.Many {
-				row[f.Alias] = child
-			} else if l, _ := child.([]any); len(l) > 0 {
-				row[f.Alias] = l[0]
-			} else {
-				row[f.Alias] = nil
-			}
-		}
-	}
-	return nil
-}
-
-// relationFor finds a relationship by field name, declared or implied by the
-// foreign key graph.
-func (e *Engine) relationFor(pol *TablePolicy, t *Table, name string) (Relation, bool) {
-	for _, r := range e.relations(t, pol) {
-		if r.Name == name {
-			return r, true
-		}
-	}
-	return Relation{}, false
 }
 
 func (e *Engine) subscribeResolver(t *Table, pol *TablePolicy, role string) graphql.FieldResolveFn {
@@ -1216,7 +1523,9 @@ func (e *Engine) whereClause(d Dialect, t *Table, rp *Role, where map[string]any
 	// Reuse the compiler's relationship-aware renderer so a mutation's where can
 	// filter by a related table (EXISTS), not just by columns.
 	c := &Compiler{tables: e.Tables, dialect: d}
-	if cond, _ := c.renderWhere(t, where, CompileOptions{Claims: claims, Args: &args}); cond != "" {
+	if cond, _, err := c.renderWhere(t, where, CompileOptions{Claims: claims, Args: &args}); err != nil {
+		return "", nil
+	} else if cond != "" {
 		parts = append(parts, cond)
 	}
 	if len(parts) == 0 {

@@ -124,6 +124,111 @@ func printSelection(b *strings.Builder, sel *ast.SelectionSet, frags map[string]
 	b.WriteString(" }")
 }
 
+// InputFromAST resolves a type node a document names against a schema's types,
+// so a stored operation's variable list can reuse the root field's own input
+// types. A type the schema does not know is an error.
+func InputFromAST(schema graphql.Schema, node ast.Type) (graphql.Input, error) {
+	t, err := inputTypeFromAST(schema, node)
+	if err != nil {
+		return nil, err
+	}
+	if t == nil || !graphql.IsInputType(t) {
+		return nil, fmt.Errorf("graphql: %s is not an input type", node)
+	}
+	return t.(graphql.Input), nil
+}
+
+// ValueFromAST reads one operation argument's literal into a plain Go value.
+// A variable resolves to nil, so only inline literals are fixed when the
+// operation is stored; the caller supplies variables at run time.
+func ValueFromAST(v ast.Value, t graphql.Input) any {
+	if v == nil || t == nil {
+		return nil
+	}
+	return valueFromAST(v, t, nil)
+}
+
+// inputTypeFromAST resolves a type reference node to the schema's type, the
+// exported surface of the executor's own resolver.
+func inputTypeFromAST(schema graphql.Schema, node ast.Type) (graphql.Type, error) {
+	switch n := node.(type) {
+	case *ast.List:
+		inner, err := inputTypeFromAST(schema, n.Type)
+		if err != nil {
+			return nil, err
+		}
+		return graphql.NewList(inner), nil
+	case *ast.NonNull:
+		inner, err := inputTypeFromAST(schema, n.Type)
+		if err != nil {
+			return nil, err
+		}
+		return graphql.NewNonNull(inner), nil
+	case *ast.Named:
+		if n.Name == nil {
+			return nil, fmt.Errorf("graphql: type node has no name")
+		}
+		return schema.Type(n.Name.Value), nil
+	default:
+		return nil, fmt.Errorf("graphql: unsupported type node %T", node)
+	}
+}
+
+// valueFromAST reads a literal (or a variable reference, which resolves to nil
+// without variable values) into a plain Go value for the named input type.
+func valueFromAST(v ast.Value, t graphql.Input, vars map[string]any) any {
+	if v == nil {
+		return nil
+	}
+	if ref, ok := v.(*ast.Variable); ok {
+		if ref.Name == nil || vars == nil {
+			return nil
+		}
+		return vars[ref.Name.Value]
+	}
+	switch tt := t.(type) {
+	case *graphql.NonNull:
+		return valueFromAST(v, tt.OfType, vars)
+	case *graphql.List:
+		if list, ok := v.(*ast.ListValue); ok {
+			out := make([]any, 0, len(list.Values))
+			for _, item := range list.Values {
+				out = append(out, valueFromAST(item, tt.OfType, vars))
+			}
+			return out
+		}
+		return []any{valueFromAST(v, tt.OfType, vars)}
+	case *graphql.InputObject:
+		obj, ok := v.(*ast.ObjectValue)
+		if !ok {
+			return nil
+		}
+		given := map[string]ast.Value{}
+		for _, f := range obj.Fields {
+			if f == nil || f.Name == nil {
+				continue
+			}
+			given[f.Name.Value] = f.Value
+		}
+		out := map[string]any{}
+		for name, field := range tt.Fields() {
+			val := valueFromAST(given[name], field.Type, vars)
+			if val == nil {
+				val = field.DefaultValue
+			}
+			if val != nil {
+				out[name] = val
+			}
+		}
+		return out
+	case *graphql.Scalar:
+		return tt.ParseLiteral(v)
+	case *graphql.Enum:
+		return tt.ParseLiteral(v)
+	}
+	return nil
+}
+
 // convertSelection flattens one GraphQL selection set into the compiler's own
 // shape, resolving fragment spreads against the document's fragments.
 func convertSelection(sel *ast.SelectionSet, frags map[string]ast.Definition) (*SelectionSet, error) {

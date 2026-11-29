@@ -42,6 +42,7 @@ type GraphQL struct {
 	Remote   string           `json:"remote,omitempty"`
 	Remotes  []Remote         `json:"remotes,omitempty"`
 	Exposes  []graphql.Expose `json:"exposes,omitempty"`
+	Actions  []graphql.Action `json:"actions,omitempty"`
 
 	engine *graphql.Engine
 	client *http.Client
@@ -148,6 +149,37 @@ func (m *GraphQL) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				// remote <url>: a passthrough proxy.
 				m.Remote = first
 			}
+		case "action":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			name := d.Val()
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			kind := d.Val()
+			var query, mutation bool
+			switch kind {
+			case "query":
+				query = true
+			case "mutation":
+				mutation = true
+			default:
+				return d.Errf("graphql: action %s must be query or mutation, got %q", name, kind)
+			}
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			a := graphql.Action{Name: name, Query: query, Mutation: mutation, Operation: d.Val()}
+			for d.NextBlock(n + 1) {
+				switch d.Val() {
+				case "roles":
+					a.Roles = append(a.Roles, d.RemainingArgs()...)
+				default:
+					return d.Errf("graphql: unknown action option %q", d.Val())
+				}
+			}
+			m.Actions = append(m.Actions, a)
 		case "role":
 			if !d.NextArg() {
 				return d.ArgErr()
@@ -257,6 +289,7 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 		Tables:   merged,
 		Policies: policies,
 		Exposes:  m.Exposes,
+		Actions:  m.Actions,
 	}
 	// Stitched remote schemas: introspect each upstream and merge its root
 	// fields into the local schema.
@@ -270,13 +303,17 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 		})
 	}
 	// Build every role's schema now, so a bad policy fails validation rather
-	// than the first request.
+	// than the first request. A stored action body is parsed and validated
+	// here too, so a typo fails `caddy validate`.
 	for _, ex := range m.Exposes {
 		for _, role := range append(append([]string{}, ex.Reads...), ex.Writes...) {
 			if _, err := m.engine.Schema(role); err != nil {
 				return fmt.Errorf("graphql: role %q: %w", role, err)
 			}
 		}
+	}
+	if err := m.engine.Prepare(); err != nil {
+		return err
 	}
 	return nil
 }
