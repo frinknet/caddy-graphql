@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/caddyserver/caddy/v2 v2.11.9
 	github.com/coder/websocket v1.8.15
-	github.com/frinknet/caddy-relay v0.0.0-00010101000000-000000000000
+	github.com/frinknet/caddy-relay v1.0.3
 	github.com/frinknet/caddy-sqlite v1.1.2
 	github.com/graphql-go/graphql v0.8.1
 	go.uber.org/zap v1.28.0
@@ -161,5 +161,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
-
-replace github.com/frinknet/caddy-relay => ../caddy-relay
