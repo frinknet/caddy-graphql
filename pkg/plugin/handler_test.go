@@ -1,14 +1,19 @@
 package plugin
 
 import (
+	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 
 	"github.com/frinknet/caddy-graphql/pkg/graphql"
+	_ "modernc.org/sqlite"
 )
 
 func parse(t *testing.T, body string) (*GraphQL, error) {
@@ -194,3 +199,84 @@ func TestParseRejectsBadDatabases(t *testing.T) {
 		})
 	}
 }
+
+func TestTemplateFuncRunsQuery(t *testing.T) {
+	// A minimal engine over an in-memory-ish sqlite table, registered as the
+	// default endpoint the template function looks up.
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "tpl.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)`); err != nil {
+		t.Fatalf("ddl: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO notes (id, body) VALUES (1, 'hi')`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	tables, err := graphql.Introspect(context.Background(), db, []string{"main"})
+	if err != nil {
+		t.Fatalf("introspect: %v", err)
+	}
+	eng := &graphql.Engine{Runtime: &tplRuntime{db: db}, Tables: tables,
+		Exposes: []graphql.Expose{{Table: "main.notes", Reads: []string{"user"}}}}
+	if _, err := eng.Schema("user"); err != nil {
+		t.Fatalf("schema: %v", err)
+	}
+	registerEndpoint(endpointKey("sqlite", "tpltest"), &endpoint{engine: eng, role: "user"})
+
+	tf := TemplateFuncs{Backend: "sqlite", Database: "tpltest"}
+	if err := tf.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("provision: %v", err)
+	}
+	fn := tf.CustomTemplateFunctions()["graphql"]
+	out, err := fn.(func(string, ...any) (any, error))(`{ main_notes { id body } }`)
+	if err != nil {
+		t.Fatalf("graphql func: %v", err)
+	}
+	data, _ := out.(map[string]any)
+	rows, _ := data["main_notes"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("rows = %v, want 1", data)
+	}
+}
+
+// tplRuntime adapts *sql.DB to graphql.Runtime for the template func test.
+type tplRuntime struct{ db *sql.DB }
+
+func (r *tplRuntime) Query(ctx context.Context, q string, args []any) ([]map[string]any, error) {
+	rows, err := r.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols, _ := rows.Columns()
+	var out []map[string]any
+	for rows.Next() {
+		dest := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range dest {
+			ptrs[i] = &dest[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		m := map[string]any{}
+		for i, c := range cols {
+			m[c] = dest[i]
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (r *tplRuntime) Write(ctx context.Context, schema, q string, args []any, returnsRows bool) (*graphql.BatchResult, error) {
+	res, err := r.db.ExecContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	return &graphql.BatchResult{Affected: n}, nil
+}
+
+func (r *tplRuntime) GenFor(schema string) uint64 { return 0 }

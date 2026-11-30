@@ -206,3 +206,34 @@ func TestBindSQLSubstitutesEveryColumn(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestCompileSelectDistinctOn(t *testing.T) {
+	tables := compileTables()
+	sel := &SelectionSet{
+		Fields: []SelectedField{{Alias: "id", Name: "id"}},
+		Args:   map[string]any{"distinct_on": []any{"author_id"}},
+	}
+	var args []any
+	sql, err := CompileSelect(sel, CompileOptions{Table: tables["app.notes"], Args: &args}, tables)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	if !strings.Contains(sql, "ROW_NUMBER() OVER (PARTITION BY \"author_id\")") {
+		t.Fatalf("distinct_on should render a window function:\n%s", sql)
+	}
+	if !strings.Contains(sql, "WHERE _caddy_rn = 1") {
+		t.Fatalf("distinct_on should keep the first row per group:\n%s", sql)
+	}
+}
+
+func TestCompileSelectDistinctOnUnknownColumn(t *testing.T) {
+	tables := compileTables()
+	sel := &SelectionSet{
+		Fields: []SelectedField{{Alias: "id", Name: "id"}},
+		Args:   map[string]any{"distinct_on": []any{"nope"}},
+	}
+	var args []any
+	if _, err := CompileSelect(sel, CompileOptions{Table: tables["app.notes"], Args: &args}, tables); err == nil {
+		t.Fatal("expected an error for an unknown distinct_on column")
+	}
+}

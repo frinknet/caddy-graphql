@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/graphql-go/graphql"
 	"github.com/graphql-go/graphql/language/ast"
 	"github.com/graphql-go/graphql/language/parser"
+	"go.uber.org/zap"
 )
 
 // BatchResult is the outcome of one write, backend-agnostic. A backend adapts
@@ -57,11 +59,27 @@ type Action struct {
 
 // RemoteSource is a stitched remote GraphQL schema: its root query fields are
 // merged into the local schema and resolved by forwarding to the upstream.
+// Types maps a type name to its kind and fields, so the local schema can
+// present the remote's types with proper structure instead of a JSON scalar.
 type RemoteSource struct {
 	Name   string
 	URL    string
 	Client *http.Client
 	Fields []string
+	Types  map[string]*RemoteType
+}
+
+// RemoteType describes one type from a remote schema: its kind (OBJECT,
+// SCALAR, ENUM, etc.) and, for object types, its fields.
+type RemoteType struct {
+	Kind   string
+	Fields []RemoteField
+}
+
+// RemoteField is one field of a remote object type.
+type RemoteField struct {
+	Name string
+	Type string // the type name, possibly wrapped in [] or !
 }
 
 // backend bundles a dialect and a runtime into a Backend.
@@ -106,6 +124,10 @@ type Engine struct {
 	Remotes  []RemoteSource
 	Actions  []Action
 
+	// Logger receives best-effort diagnostics (a failed event trigger). Nil
+	// disables logging; the plugin sets it from the Caddy context.
+	Logger *zap.Logger
+
 	mu      sync.Mutex
 	schemas map[string]graphql.Schema
 
@@ -115,11 +137,12 @@ type Engine struct {
 
 	// Per-build caches so a table's Where/Order input type is one instance
 	// within a role's schema (graphql-go requires unique type names).
-	whereCache map[string]*graphql.InputObject
-	orderCache map[string]*graphql.InputObject
-	setCache   map[string]*graphql.InputObject
-	aggCache   map[string]*graphql.Object
-	enumCache  map[string]*graphql.Enum
+	whereCache     map[string]*graphql.InputObject
+	orderCache     map[string]*graphql.InputObject
+	setCache       map[string]*graphql.InputObject
+	setScalarCache map[string]*graphql.Scalar
+	aggCache       map[string]*graphql.Object
+	enumCache      map[string]*graphql.Enum
 }
 
 func (e *Engine) dialect() Dialect {
@@ -566,6 +589,7 @@ func (e *Engine) buildSchema(role string, building bool) (graphql.Schema, error)
 	e.whereCache = map[string]*graphql.InputObject{}
 	e.orderCache = map[string]*graphql.InputObject{}
 	e.setCache = map[string]*graphql.InputObject{}
+	e.setScalarCache = map[string]*graphql.Scalar{}
 	e.aggCache = map[string]*graphql.Object{}
 	e.enumCache = map[string]*graphql.Enum{}
 	queryFields := graphql.Fields{}
@@ -622,11 +646,15 @@ func (e *Engine) buildSchema(role string, building bool) (graphql.Schema, error)
 		}
 	}
 	// Stitched remote schemas: each remote's root fields join the query root,
-	// namespaced by the remote name, and resolve by forwarding upstream.
+	// namespaced by the remote name, and resolve by forwarding upstream. The
+	// return type is built from the remote's own type info, so nested
+	// selections and arguments are properly typed.
+	remoteTypes := map[string]graphql.Output{}
 	for _, r := range e.Remotes {
 		for _, f := range r.Fields {
+			t := e.remoteFieldType(r, f, remoteTypes)
 			queryFields[r.Name+"_"+f] = &graphql.Field{
-				Type:    jsonScalar,
+				Type:    t,
 				Resolve: e.remoteResolver(r, f),
 			}
 		}
@@ -702,14 +730,6 @@ func (e *Engine) buildObject(t *Table, pol *TablePolicy, role string, objects ma
 			for _, rel := range e.relations(t, pol) {
 				target, ok := e.Tables[strings.ToLower(rel.Table)]
 				if !ok {
-					continue
-				}
-				// A relationship is compiled into the parent's single
-				// statement, so it must stay inside one backend. A link that
-				// crosses backends cannot be a correlated subquery and cannot
-				// be stitched per row without a join engine, so it is left out
-				// of the schema rather than emitted as a field that errors.
-				if !e.sameBackend(t, target) {
 					continue
 				}
 				child := e.buildObject(target, e.Policies[strings.ToLower(rel.Table)], role, objects)
@@ -800,8 +820,114 @@ func (e *Engine) remoteResolver(r RemoteSource, field string) graphql.FieldResol
 	}
 }
 
-// relations lists the declared relationships plus the ones the foreign key
-// graph implies, without duplicating a declared pair.
+// remoteFieldType builds the GraphQL output type for a remote root field. It
+// looks up the field's type in the remote's type map and constructs the
+// corresponding GraphQL type, caching object types by name to avoid
+// duplicates. If the remote type info is missing, it falls back to jsonScalar.
+func (e *Engine) remoteFieldType(r RemoteSource, field string, cache map[string]graphql.Output) graphql.Output {
+	if r.Types == nil {
+		return jsonScalar
+	}
+	// Find the root field's type. The introspection stores the query type's
+	// fields; look up the field by name.
+	queryType, ok := r.Types["Query"]
+	if !ok {
+		return jsonScalar
+	}
+	var fieldType string
+	for _, f := range queryType.Fields {
+		if f.Name == field {
+			fieldType = f.Type
+			break
+		}
+	}
+	if fieldType == "" {
+		return jsonScalar
+	}
+	return e.remoteTypeRef(r, fieldType, cache)
+}
+
+// remoteTypeRef resolves a type reference string (possibly wrapped in [] or !)
+// to a GraphQL output type, building object types from the remote's type map.
+func (e *Engine) remoteTypeRef(r RemoteSource, ref string, cache map[string]graphql.Output) graphql.Output {
+	ref = strings.TrimSpace(ref)
+	// Strip non-null wrapper.
+	if strings.HasSuffix(ref, "!") {
+		inner := e.remoteTypeRef(r, ref[:len(ref)-1], cache)
+		if inner == nil {
+			return nil
+		}
+		return graphql.NewNonNull(inner)
+	}
+	// Handle list wrapper.
+	if strings.HasPrefix(ref, "[") && strings.HasSuffix(ref, "]") {
+		inner := e.remoteTypeRef(r, ref[1:len(ref)-1], cache)
+		if inner == nil {
+			return nil
+		}
+		return graphql.NewList(inner)
+	}
+	// Named type.
+	name := ref
+	if cached, ok := cache[name]; ok {
+		return cached
+	}
+	rt, ok := r.Types[name]
+	if !ok {
+		// Unknown type: fall back to string.
+		return graphql.String
+	}
+	switch rt.Kind {
+	case "OBJECT":
+		obj := e.buildRemoteObject(r, name, cache)
+		cache[name] = obj
+		return obj
+	case "SCALAR":
+		// Map common scalars.
+		switch name {
+		case "Int":
+			return graphql.Int
+		case "Float":
+			return graphql.Float
+		case "Boolean":
+			return graphql.Boolean
+		case "ID":
+			return graphql.ID
+		default:
+			return graphql.String
+		}
+	case "ENUM":
+		// Build an enum from the remote's values.
+		vc := graphql.EnumValueConfigMap{}
+		for _, f := range rt.Fields {
+			vc[f.Name] = &graphql.EnumValueConfig{Value: f.Name}
+		}
+		en := graphql.NewEnum(graphql.EnumConfig{Name: name, Values: vc})
+		cache[name] = en
+		return en
+	default:
+		return graphql.String
+	}
+}
+
+// buildRemoteObject creates a GraphQL object type for a remote OBJECT type.
+func (e *Engine) buildRemoteObject(r RemoteSource, name string, cache map[string]graphql.Output) *graphql.Object {
+	fields := graphql.Fields{}
+	rt := r.Types[name]
+	for _, f := range rt.Fields {
+		ft := e.remoteTypeRef(r, f.Type, cache)
+		if ft == nil {
+			continue
+		}
+		fields[f.Name] = &graphql.Field{Type: ft}
+	}
+	// Add __typename.
+	fields["__typename"] = &graphql.Field{Type: graphql.String}
+	return graphql.NewObject(graphql.ObjectConfig{
+		Name:   name,
+		Fields: fields,
+	})
+}
 func (e *Engine) relations(t *Table, pol *TablePolicy) []Relation {
 	var out []Relation
 	if pol != nil {
@@ -964,7 +1090,7 @@ func (e *Engine) setInput(t *Table, rp *Role) *graphql.InputObject {
 		if !rp.Allows(c.Name) {
 			continue
 		}
-		fields[c.Name] = &graphql.InputObjectFieldConfig{Type: scalar(c.Type)}
+		fields[c.Name] = &graphql.InputObjectFieldConfig{Type: e.setScalar(t, c)}
 	}
 	s := graphql.NewInputObject(graphql.InputObjectConfig{
 		Name:   typeName(t) + "Set",
@@ -973,6 +1099,28 @@ func (e *Engine) setInput(t *Table, rp *Role) *graphql.InputObject {
 	if e.setCache != nil {
 		e.setCache[key] = s
 	}
+	return s
+}
+
+// setScalar is the per-column `_set` field type: a custom scalar that accepts
+// either a plain literal (the Hasura form) or an operator map
+// (`_inc`/`_dec`/`_append`/`_prepend`/`_delete_key`). It parses to a plain Go
+// value, so the update path can tell a literal from an operator by shape.
+func (e *Engine) setScalar(t *Table, c Column) *graphql.Scalar {
+	key := typeName(t) + c.Name + "SetOp"
+	if e.setScalarCache == nil {
+		e.setScalarCache = map[string]*graphql.Scalar{}
+	}
+	if s, ok := e.setScalarCache[key]; ok {
+		return s
+	}
+	s := graphql.NewScalar(graphql.ScalarConfig{
+		Name:         key,
+		Serialize:    func(v any) any { return v },
+		ParseValue:   func(v any) any { return v },
+		ParseLiteral: func(a ast.Value) any { return literalValue(a) },
+	})
+	e.setScalarCache[key] = s
 	return s
 }
 
@@ -1173,9 +1321,10 @@ func (e *Engine) orderInput(t *Table, rp *Role) *graphql.InputObject {
 // listArgs are the args every root and relationship field accepts for paging.
 func listArgs(order *graphql.InputObject) graphql.FieldConfigArgument {
 	return graphql.FieldConfigArgument{
-		"limit":    &graphql.ArgumentConfig{Type: graphql.Int},
-		"offset":   &graphql.ArgumentConfig{Type: graphql.Int},
-		"order_by": &graphql.ArgumentConfig{Type: graphql.NewList(order)},
+		"limit":       &graphql.ArgumentConfig{Type: graphql.Int},
+		"offset":      &graphql.ArgumentConfig{Type: graphql.Int},
+		"order_by":    &graphql.ArgumentConfig{Type: graphql.NewList(order)},
+		"distinct_on": &graphql.ArgumentConfig{Type: graphql.NewList(graphql.String)},
 	}
 }
 
@@ -1188,6 +1337,7 @@ func (e *Engine) selectResolver(t *Table, pol *TablePolicy, role string) graphql
 		if err != nil {
 			return nil, err
 		}
+		sel = e.augmentForStitching(t, pol, sel)
 		var args []any
 		b := e.backendFor(t)
 		sql, err := CompileSelect(sel, CompileOptions{
@@ -1205,8 +1355,256 @@ func (e *Engine) selectResolver(t *Table, pol *TablePolicy, role string) graphql
 		if err != nil {
 			return nil, err
 		}
+		// Stitch cross-backend relationships: the SQL compiled without them,
+		// so query each child backend and merge the results into the parent
+		// rows by the relation's mapping.
+		list, _ := out.([]any)
+		if err := e.stitchCrossBackend(p.Context, t, sel, list, role, claims(p.Context)); err != nil {
+			return nil, err
+		}
 		return out, nil
 	}
+}
+
+// stitchCrossBackend fills in relationship fields that cross backends. It
+// walks the selection set, finds relations whose target lives on a different
+// backend, queries the child rows through the target's backend, and merges
+// them into each parent row by the relation's column mapping.
+func (e *Engine) stitchCrossBackend(ctx context.Context, t *Table, sel *SelectionSet, rows []any, role string, cl map[string]any) error {
+	if len(rows) == 0 || sel == nil {
+		return nil
+	}
+	pol := e.Policies[strings.ToLower(t.Qualified())]
+	for _, f := range sel.Fields {
+		if f.Select == nil {
+			continue
+		}
+		rel, ok := e.findRelation(pol, t, f.Name)
+		if !ok {
+			continue
+		}
+		target := e.Tables[strings.ToLower(rel.Table)]
+		if target == nil || e.sameBackend(t, target) {
+			continue
+		}
+		// Collect the mapping values from parent rows.
+		localCols := make([]string, 0, len(rel.Mapping))
+		for k := range rel.Mapping {
+			localCols = append(localCols, k)
+		}
+		sort.Strings(localCols)
+		// Build a lookup: local value -> parent row indices.
+		lookup := map[string][]int{}
+		for i, row := range rows {
+			m, ok := row.(map[string]any)
+			if !ok {
+				continue
+			}
+			key := make([]any, len(localCols))
+			for j, c := range localCols {
+				key[j] = m[c]
+			}
+			k := fmt.Sprint(key...)
+			lookup[k] = append(lookup[k], i)
+		}
+		// Query child rows from the target backend. Ensure the mapping
+		// columns are selected so the join key is present in the result.
+		childPol := e.Policies[strings.ToLower(target.Qualified())]
+		childSel := e.augmentSelection(f.Select, rel.Mapping)
+		childArgs := f.Args
+		childRows, err := e.queryChildRows(ctx, target, childPol, role, childSel, childArgs)
+		if err != nil {
+			return err
+		}
+		// Group child rows by the remote mapping columns.
+		remoteCols := make([]string, 0, len(rel.Mapping))
+		for _, v := range rel.Mapping {
+			remoteCols = append(remoteCols, v)
+		}
+		_ = remoteCols
+		childByKey := map[string][]any{}
+		for _, cr := range childRows {
+			cm, ok := cr.(map[string]any)
+			if !ok {
+				continue
+			}
+			key := make([]any, len(localCols))
+			for j, rc := range localCols {
+				remoteCol := rel.Mapping[rc]
+				key[j] = cm[remoteCol]
+			}
+			k := fmt.Sprint(key...)
+			childByKey[k] = append(childByKey[k], cr)
+		}
+		// Merge into parent rows.
+		for k, indices := range lookup {
+			children := childByKey[k]
+			if children == nil {
+				children = []any{}
+			}
+			if !rel.Many && len(children) > 0 {
+				children = children[:1]
+			}
+			for _, idx := range indices {
+				pm := rows[idx].(map[string]any)
+				pm[f.Alias] = children
+				if !rel.Many {
+					if len(children) > 0 {
+						pm[f.Alias] = children[0]
+					} else {
+						pm[f.Alias] = nil
+					}
+				}
+			}
+		}
+		// Recurse into the child selection for nested cross-backend relations.
+		for _, cr := range childRows {
+			cm, ok := cr.(map[string]any)
+			if !ok {
+				continue
+			}
+			childList := []any{cm}
+			if err := e.stitchCrossBackend(ctx, target, childSel, childList, role, cl); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// augmentForStitching returns a copy of sel with the local mapping columns of
+// any cross-backend relationship added as top-level fields, so the parent SQL
+// selects the join key and the stitcher can match rows.
+func (e *Engine) augmentForStitching(t *Table, pol *TablePolicy, sel *SelectionSet) *SelectionSet {
+	if sel == nil {
+		return sel
+	}
+	needed := map[string]bool{}
+	for _, f := range sel.Fields {
+		if f.Select == nil {
+			continue
+		}
+		rel, ok := e.findRelation(pol, t, f.Name)
+		if !ok {
+			continue
+		}
+		target := e.Tables[strings.ToLower(rel.Table)]
+		if target == nil || e.sameBackend(t, target) {
+			continue
+		}
+		for local := range rel.Mapping {
+			needed[local] = true
+		}
+	}
+	if len(needed) == 0 {
+		return sel
+	}
+	present := map[string]bool{}
+	for _, f := range sel.Fields {
+		present[f.Name] = true
+	}
+	fields := make([]SelectedField, len(sel.Fields))
+	copy(fields, sel.Fields)
+	for col := range needed {
+		if !present[col] {
+			fields = append(fields, SelectedField{Alias: col, Name: col})
+		}
+	}
+	return &SelectionSet{Fields: fields, Args: sel.Args}
+}
+
+// augmentSelection returns a copy of sel with the mapping columns added as
+// top-level fields (if not already present), so the stitcher can match child
+// rows to parent rows by the relation's join key.
+func (e *Engine) augmentSelection(sel *SelectionSet, mapping map[string]string) *SelectionSet {
+	if sel == nil {
+		return &SelectionSet{Fields: []SelectedField{}}
+	}
+	// Collect the remote columns we need (the values of the mapping).
+	needed := map[string]bool{}
+	for _, remote := range mapping {
+		needed[remote] = true
+	}
+	// Check which are already in the selection.
+	present := map[string]bool{}
+	for _, f := range sel.Fields {
+		present[f.Name] = true
+	}
+	// Build the augmented field list.
+	fields := make([]SelectedField, len(sel.Fields))
+	copy(fields, sel.Fields)
+	for col := range needed {
+		if !present[col] {
+			fields = append(fields, SelectedField{Alias: col, Name: col})
+		}
+	}
+	return &SelectionSet{Fields: fields, Args: sel.Args}
+}
+
+// findRelation looks up a relation by field name, checking the policy first
+// then falling back to the foreign key graph.
+func (e *Engine) findRelation(pol *TablePolicy, t *Table, name string) (Relation, bool) {
+	if pol != nil {
+		for _, r := range pol.Relations {
+			if r.Name == name {
+				return r, true
+			}
+		}
+	}
+	for _, fk := range t.ForeignKeys {
+		if strings.EqualFold(fk.Column, name) ||
+			strings.EqualFold(strings.TrimSuffix(fk.Column, "_id"), name) ||
+			strings.EqualFold(fk.RefTable, name) ||
+			name == strings.ReplaceAll(t.Schema+"."+fk.RefTable, ".", "_") {
+			return Relation{
+				Name:    strings.ReplaceAll(t.Schema+"."+fk.RefTable, ".", "_"),
+				Table:   t.Schema + "." + fk.RefTable,
+				Mapping: map[string]string{fk.Column: fk.RefColumn},
+			}, true
+		}
+	}
+	for _, other := range e.Tables {
+		for _, fk := range other.ForeignKeys {
+			if !strings.EqualFold(fk.RefTable, t.Name) {
+				continue
+			}
+			if strings.EqualFold(other.Name, name) || strings.EqualFold(fk.Column, name) {
+				return Relation{
+					Name:    other.Name,
+					Table:   other.Qualified(),
+					Mapping: map[string]string{fk.RefColumn: fk.Column},
+					Many:    true,
+				}, true
+			}
+		}
+	}
+	return Relation{}, false
+}
+
+// queryChildRows runs a selection against the child table's own backend and
+// returns the decoded rows.
+func (e *Engine) queryChildRows(ctx context.Context, t *Table, pol *TablePolicy, role string, sel *SelectionSet, args map[string]any) ([]any, error) {
+	b := e.backendFor(t)
+	childSel := *sel
+	childSel.Args = args
+	var bindArgs []any
+	sql, err := CompileSelect(&childSel, CompileOptions{
+		Table: t, Policy: pol, Role: role, Claims: claims(ctx), Dialect: b.Dialect(),
+		Where: asMap(args["where"]), Args: &bindArgs,
+	}, e.Tables)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := b.Runtime().Query(ctx, sql, bindArgs)
+	if err != nil {
+		return nil, err
+	}
+	out, err := decodeRows(b.Dialect(), rows)
+	if err != nil {
+		return nil, err
+	}
+	list, _ := out.([]any)
+	return list, nil
 }
 
 func (e *Engine) subscribeResolver(t *Table, pol *TablePolicy, role string) graphql.FieldResolveFn {
@@ -1365,8 +1763,10 @@ func (e *Engine) insertResolver(t *Table, rp *Role) graphql.FieldResolveFn {
 				return nil, err
 			}
 			if len(res.Rows) == 0 {
+				e.fireTriggers(t, "INSERT", map[string]any{})
 				return map[string]any{}, nil
 			}
+			e.fireTriggers(t, "INSERT", res.Rows[0])
 			return res.Rows[0], nil
 		}
 		// No RETURNING (MySQL): write, then read the row back by last insert id
@@ -1382,10 +1782,12 @@ func (e *Engine) insertResolver(t *Table, rp *Role) graphql.FieldResolveFn {
 					return nil, err
 				}
 				if len(rows) > 0 {
+					e.fireTriggers(t, "INSERT", rows[0])
 					return rows[0], nil
 				}
 			}
 		}
+		e.fireTriggers(t, "INSERT", map[string]any{})
 		return map[string]any{}, nil
 	}
 }
@@ -1466,18 +1868,12 @@ func (e *Engine) updateResolver(t *Table, rp *Role) graphql.FieldResolveFn {
 	return func(p graphql.ResolveParams) (any, error) {
 		set, _ := p.Args["_set"].(map[string]any)
 		where, _ := p.Args["where"].(map[string]any)
-		cols, vals := splitObject(t, rp, set)
-		if len(cols) == 0 {
-			return int64(0), nil
-		}
 		b := e.backendFor(t)
 		d := b.Dialect()
 		qi := d.QuoteIdent
-		sets := make([]string, 0, len(cols))
-		args := make([]any, 0, len(cols))
-		for _, c := range cols {
-			sets = append(sets, qi(c)+" = "+d.Placeholder(len(args)+1))
-			args = append(args, vals[c])
+		sets, args := e.setClauses(d, t, rp, set)
+		if len(sets) == 0 {
+			return int64(0), nil
 		}
 		cond, condArgs := e.whereClause(d, t, rp, where, claims(p.Context))
 		args = append(args, condArgs...)
@@ -1487,8 +1883,200 @@ func (e *Engine) updateResolver(t *Table, rp *Role) graphql.FieldResolveFn {
 		if err != nil {
 			return nil, err
 		}
+		e.fireTriggers(t, "UPDATE", map[string]any{"where": where, "_set": set})
 		return res.Affected, nil
 	}
+}
+
+// setClauses renders the SET list for an update from the `_set` argument. Each
+// column value is either a literal (the plain Hasura form) or an operator map
+// (`_inc`/`_dec`/`_append`/`_prepend`/`_delete_key`). Operators that reference
+// the column's current value render `col = <expr>` and bind their operand;
+// literals bind directly.
+func (e *Engine) setClauses(d Dialect, t *Table, rp *Role, set map[string]any) ([]string, []any) {
+	qi := d.QuoteIdent
+	var sets []string
+	var args []any
+	for k, v := range set {
+		c, ok := t.Column(k)
+		if !ok || !rp.Allows(c.Name) || v == nil {
+			continue
+		}
+		col := qi(c.Name)
+		if m, ok := v.(map[string]any); ok {
+			if expr, operand, ok := setOperator(d, col, m); ok {
+				sets = append(sets, col+" = "+expr)
+				if operand != nil {
+					args = append(args, operand)
+				}
+				continue
+			}
+		}
+		sets = append(sets, col+" = "+d.Placeholder(len(args)+1))
+		args = append(args, v)
+	}
+	return sets, args
+}
+
+// setOperator renders the right-hand side of an operator map and returns the
+// operand to bind (nil for `_delete_key`, whose key is inlined). ok is false
+// when the map names no recognized operator, in which case the caller treats
+// the value as a literal.
+func setOperator(d Dialect, col string, m map[string]any) (expr string, operand any, ok bool) {
+	ph := d.Placeholder(1)
+	switch {
+	case m["_inc"] != nil:
+		return col + " + " + ph, m["_inc"], true
+	case m["_dec"] != nil:
+		return col + " - " + ph, m["_dec"], true
+	case m["_append"] != nil:
+		return "json_insert(" + col + ", '$[#]', json(" + ph + "))", m["_append"], true
+	case m["_prepend"] != nil:
+		return "json_insert(" + col + ", '$[0]', json(" + ph + "))", m["_prepend"], true
+	case m["_delete_key"] != nil:
+		if s, isStr := m["_delete_key"].(string); isStr && s != "" {
+			return "json_remove(" + col + ", '$." + s + "')", nil, true
+		}
+	}
+	return "", nil, false
+}
+
+// fireTriggers emits one webhook per matching trigger after a successful
+// mutation. It is best-effort and asynchronous: a slow or dead hook is logged
+// and never blocks or fails the GraphQL response. The payload carries the
+// trigger name, the operation, the table, and the mutation's data: the new row
+// for an insert, the where+_set for an update, the where for a delete.
+func (e *Engine) fireTriggers(t *Table, op string, data map[string]any) {
+	pol := e.Policies[strings.ToLower(t.Qualified())]
+	if pol == nil || len(pol.Triggers) == 0 {
+		return
+	}
+	for _, tr := range pol.Triggers {
+		if !tr.Fires(op) {
+			continue
+		}
+		if len(tr.Filter) > 0 && !e.triggerMatches(tr.Filter, data) {
+			continue
+		}
+		payload, err := json.Marshal(map[string]any{
+			"trigger": tr.Name,
+			"op":      op,
+			"table":   t.Qualified(),
+			"data":    data,
+		})
+		if err != nil {
+			continue
+		}
+		go e.postTrigger(tr, payload)
+	}
+}
+
+// postTrigger POSTs one trigger payload, logging any failure. It runs in its
+// own goroutine so the mutation returns without waiting on the webhook.
+func (e *Engine) postTrigger(tr Trigger, payload []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tr.URL, bytes.NewReader(payload))
+	if err != nil {
+		e.logTrigger(tr, err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range tr.Headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := triggerClient.Do(req)
+	if err != nil {
+		e.logTrigger(tr, err)
+		return
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode >= 400 {
+		e.logTrigger(tr, fmt.Errorf("status %d", resp.StatusCode))
+	}
+}
+
+func (e *Engine) logTrigger(tr Trigger, err error) {
+	if e.Logger != nil {
+		e.Logger.Error("graphql: trigger failed", zap.String("trigger", tr.Name), zap.Error(err))
+	}
+}
+
+// triggerClient is the shared webhook client. A trigger must never stall a
+// mutation, so the per-request timeout bounds it.
+var triggerClient = &http.Client{Timeout: 10 * time.Second}
+
+// triggerMatches reports whether a trigger's filter matches the mutation data.
+// For an insert the data is the new row; for an update/delete it is the
+// where+_set map. A filter is the same per-column grammar a where uses, so it
+// is evaluated column by column against the data.
+func (e *Engine) triggerMatches(filter map[string]any, data map[string]any) bool {
+	for col, cond := range filter {
+		m, ok := cond.(map[string]any)
+		if !ok {
+			if v, exists := data[col]; !exists || v != cond {
+				return false
+			}
+			continue
+		}
+		got, exists := data[col]
+		if !exists {
+			return false
+		}
+		for op, operand := range m {
+			if !matchOp(got, op, operand) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// matchOp evaluates one comparison operator against a value.
+func matchOp(got any, op string, operand any) bool {
+	switch op {
+	case "_eq":
+		return fmt.Sprint(got) == fmt.Sprint(operand)
+	case "_neq":
+		return fmt.Sprint(got) != fmt.Sprint(operand)
+	case "_gt":
+		return cmpNum(got, operand) > 0
+	case "_gte":
+		return cmpNum(got, operand) >= 0
+	case "_lt":
+		return cmpNum(got, operand) < 0
+	case "_lte":
+		return cmpNum(got, operand) <= 0
+	}
+	return false
+}
+
+func cmpNum(a, b any) int {
+	af, aok := toFloat(a)
+	bf, bok := toFloat(b)
+	if !aok || !bok {
+		return strings.Compare(fmt.Sprint(a), fmt.Sprint(b))
+	}
+	switch {
+	case af < bf:
+		return -1
+	case af > bf:
+		return 1
+	}
+	return 0
+}
+
+func toFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case float64:
+		return n, true
+	}
+	return 0, false
 }
 
 func (e *Engine) deleteResolver(t *Table, rp *Role) graphql.FieldResolveFn {
@@ -1503,6 +2091,7 @@ func (e *Engine) deleteResolver(t *Table, rp *Role) graphql.FieldResolveFn {
 		if err != nil {
 			return nil, err
 		}
+		e.fireTriggers(t, "DELETE", map[string]any{"where": where})
 		return res.Affected, nil
 	}
 }

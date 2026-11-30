@@ -12,6 +12,7 @@ import (
 
 func init() {
 	caddy.RegisterModule(new(plugin.GraphQL))
+	caddy.RegisterModule(new(plugin.TemplateFuncs))
 	httpcaddyfile.RegisterHandlerDirective("graphql", plugin.ParseGraphQL)
 	httpcaddyfile.RegisterDirectiveOrder("graphql", "before", "respond")
 }

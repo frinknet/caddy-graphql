@@ -58,6 +58,42 @@ type DeletePerm struct {
 	Filter map[string]any
 }
 
+// Trigger is one event trigger on a table: a name, the operations that fire
+// it, the webhook URL, optional headers, and an optional filter. After a
+// successful mutation the engine POSTs a JSON payload to URL; a trigger whose
+// filter does not match the mutated row stays silent.
+type Trigger struct {
+	Name    string
+	On      TriggerOn
+	URL     string
+	Headers map[string]string
+	Filter  map[string]any
+}
+
+// TriggerOn selects which operations fire a trigger. A zero value (all false)
+// means every operation, matching Hasura's default.
+type TriggerOn struct {
+	Insert bool
+	Update bool
+	Delete bool
+}
+
+// Fires reports whether the trigger runs for an operation ("INSERT",
+// "UPDATE", "DELETE").
+func (t Trigger) Fires(op string) bool {
+	switch op {
+	case "INSERT":
+		return t.On.Insert || !t.On.any()
+	case "UPDATE":
+		return t.On.Update || !t.On.any()
+	case "DELETE":
+		return t.On.Delete || !t.On.any()
+	}
+	return false
+}
+
+func (o TriggerOn) any() bool { return o.Insert || o.Update || o.Delete }
+
 // TablePolicy is everything declared for one exposed table beyond its name.
 type TablePolicy struct {
 	Relations []Relation
@@ -65,8 +101,9 @@ type TablePolicy struct {
 	Roles     map[string]*Role
 	// Enums maps a column to its allowed string values, exposed as a GraphQL
 	// enum. Scalars maps a column to a named custom scalar.
-	Enums   map[string][]string
-	Scalars map[string]string
+	Enums    map[string][]string
+	Scalars  map[string]string
+	Triggers []Trigger
 }
 
 // policyFile mirrors the YAML shape: relationships and fields are maps keyed
@@ -76,7 +113,21 @@ type policyFile struct {
 	Fields        map[string]fieldFile    `yaml:"fields"`
 	Enums         map[string][]string     `yaml:"enums"`
 	Scalars       map[string]string       `yaml:"scalars"`
+	Triggers      map[string]triggerFile  `yaml:"triggers"`
 	Role          map[string]*roleFile    `yaml:"role"`
+}
+
+type triggerFile struct {
+	On      *triggerOnFile    `yaml:"on"`
+	URL     string            `yaml:"url"`
+	Headers map[string]string `yaml:"headers"`
+	Filter  map[string]any    `yaml:"filter"`
+}
+
+type triggerOnFile struct {
+	Insert *bool `yaml:"insert"`
+	Update *bool `yaml:"update"`
+	Delete *bool `yaml:"delete"`
 }
 
 type relationFile struct {
@@ -147,6 +198,25 @@ func LoadPolicy(dir, table string) (*TablePolicy, error) {
 			return nil, fmt.Errorf("graphql: policy %s: field %q has no sql", path, name)
 		}
 		out.Fields = append(out.Fields, Field{Name: name, SQL: f.SQL})
+	}
+	for name, tf := range pf.Triggers {
+		if tf.URL == "" {
+			return nil, fmt.Errorf("graphql: policy %s: trigger %q has no url", path, name)
+		}
+		t := Trigger{Name: name, URL: tf.URL, Headers: tf.Headers, Filter: tf.Filter}
+		if tf.On != nil {
+			t.On = TriggerOn{}
+			if tf.On.Insert != nil {
+				t.On.Insert = *tf.On.Insert
+			}
+			if tf.On.Update != nil {
+				t.On.Update = *tf.On.Update
+			}
+			if tf.On.Delete != nil {
+				t.On.Delete = *tf.On.Delete
+			}
+		}
+		out.Triggers = append(out.Triggers, t)
 	}
 	for name, rf := range pf.Role {
 		if rf == nil {

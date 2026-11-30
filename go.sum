@@ -140,6 +140,8 @@ github.com/felixge/httpsnoop v1.1.0 h1:3YtUj32ZZkqZtt3sZZsClsymw/QDuVfpNhoA31zeO
 github.com/felixge/httpsnoop v1.1.0/go.mod h1:Zqxgdd+1Rkcz8euOqdr7lqgCRJztwr5hp9vDSi5UZCE=
 github.com/frankban/quicktest v1.14.6 h1:7Xjx+VpznH+oBnejlPUj8oUpdxnVs4f8XU8WnHkI4W8=
 github.com/frankban/quicktest v1.14.6/go.mod h1:4ptaffx2x8+WTWXmUCuVU6aPUX1/Mz7zb5vbUoiM6w0=
+github.com/frinknet/caddy-relay v1.0.6 h1:WgH2COjYP+nwTmKxGvQ8OVv4RWWFZ0yFka69/qNnY4Q=
+github.com/frinknet/caddy-relay v1.0.6/go.mod h1:3KpIIDAPRT4SDQmVSAcnAom/7R6LlH+Dsg+ixAaNaBw=
 github.com/frinknet/caddy-sqlite v1.1.2 h1:83yM8ojXV3TT2hED1TgkTQyteWLBWPWWEBV9z9/uURI=
 github.com/frinknet/caddy-sqlite v1.1.2/go.mod h1:TkK3bCrt8MwRek4VU9AQUZsmAY/rSbCVbNwrvLe9EXg=
 github.com/fsnotify/fsnotify v1.4.7/go.mod h1:jwhsz4b93w/PPRr/qN1Yymfu8t87LnFCMoQvtojpjFo=

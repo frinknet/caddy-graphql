@@ -290,16 +290,17 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 		Policies: policies,
 		Exposes:  m.Exposes,
 		Actions:  m.Actions,
+		Logger:   m.log,
 	}
 	// Stitched remote schemas: introspect each upstream and merge its root
-	// fields into the local schema.
+	// fields and types into the local schema.
 	for _, r := range m.Remotes {
-		fields, err := introspectRemote(ctx, r.URL)
+		fields, types, err := introspectRemote(ctx, r.URL)
 		if err != nil {
 			return fmt.Errorf("graphql: remote %s: %w", r.Name, err)
 		}
 		m.engine.Remotes = append(m.engine.Remotes, graphql.RemoteSource{
-			Name: r.Name, URL: r.URL, Client: m.client, Fields: fields,
+			Name: r.Name, URL: r.URL, Client: m.client, Fields: fields, Types: types,
 		})
 	}
 	// Build every role's schema now, so a bad policy fails validation rather
@@ -315,6 +316,8 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 	if err := m.engine.Prepare(); err != nil {
 		return err
 	}
+	// Publish the engine so the `graphql` template function can reach it.
+	registerEndpoint(endpointKey(m.backend(), m.Database), &endpoint{engine: m.engine, role: m.Role})
 	return nil
 }
 
@@ -374,45 +377,100 @@ type graphQLRequest struct {
 	OperationName string         `json:"operationName"`
 }
 
-// introspectRemote asks an upstream GraphQL endpoint for its root query fields.
-func introspectRemote(ctx context.Context, url string) ([]string, error) {
-	q := `{ __schema { queryType { fields { name } } } }`
+// introspectRemote asks an upstream GraphQL endpoint for its root query fields
+// and type definitions, so the local schema can present remote types with
+// proper structure instead of a JSON scalar.
+func introspectRemote(ctx context.Context, url string) ([]string, map[string]*graphql.RemoteType, error) {
+	q := `{ __schema {
+		queryType { fields { name type { kind name ofType { kind name ofType { kind name } } } } }
+		types { kind name fields(includeDeprecated: true) { name type { kind name ofType { kind name ofType { kind name } } } } }
+	} }`
 	payload, _ := json.Marshal(map[string]any{"query": q})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var out struct {
 		Data struct {
 			Schema struct {
 				QueryType struct {
 					Fields []struct {
-						Name string `json:"name"`
+						Name string   `json:"name"`
+						Type *typeRef `json:"type"`
 					} `json:"fields"`
 				} `json:"queryType"`
+				Types []struct {
+					Kind   string `json:"kind"`
+					Name   string `json:"name"`
+					Fields []struct {
+						Name string   `json:"name"`
+						Type *typeRef `json:"type"`
+					} `json:"fields"`
+				} `json:"types"`
 			} `json:"__schema"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	// Build type map.
+	types := map[string]*graphql.RemoteType{}
+	for _, t := range out.Data.Schema.Types {
+		if strings.HasPrefix(t.Name, "__") {
+			continue
+		}
+		rt := &graphql.RemoteType{Kind: t.Kind}
+		for _, f := range t.Fields {
+			ref := ""
+			if f.Type != nil {
+				ref = typeRefString(f.Type.Kind, f.Type.Name, f.Type.OfType)
+			}
+			rt.Fields = append(rt.Fields, graphql.RemoteField{
+				Name: f.Name,
+				Type: ref,
+			})
+		}
+		types[t.Name] = rt
+	}
+	// Collect root field names and their types.
 	var names []string
-	for _, f := range out.Data.Schema.QueryType.Fields {
-		if !strings.HasPrefix(f.Name, "__") {
-			names = append(names, f.Name)
+	queryType := types["Query"]
+	if queryType != nil {
+		for _, f := range queryType.Fields {
+			if !strings.HasPrefix(f.Name, "__") {
+				names = append(names, f.Name)
+			}
 		}
 	}
-	return names, nil
+	return names, types, nil
+}
+
+// typeRef is one node in a GraphQL type reference chain.
+type typeRef struct {
+	Kind   string   `json:"kind"`
+	Name   string   `json:"name"`
+	OfType *typeRef `json:"ofType"`
+}
+
+// typeRefString renders a type reference as a string like "[User!]!".
+func typeRefString(kind, name string, ofType *typeRef) string {
+	if kind == "NON_NULL" && ofType != nil {
+		return typeRefString(ofType.Kind, ofType.Name, ofType.OfType) + "!"
+	}
+	if kind == "LIST" && ofType != nil {
+		return "[" + typeRefString(ofType.Kind, ofType.Name, ofType.OfType) + "]"
+	}
+	return name
 }
 
 // serveRemote proxies the request to the upstream GraphQL endpoint declared by

@@ -71,6 +71,14 @@ func CompileSelect(sel *SelectionSet, opts CompileOptions, tables map[string]*Ta
 	}
 	qi := d.QuoteIdent
 	from := qi(opts.Table.Schema) + "." + qi(opts.Table.Name)
+	// distinct_on takes priority: it already folds in where/order/limit/offset,
+	// so it must run before innerSelect (which would otherwise claim order_by).
+	if inner, changed, err := c.distinctSelect(opts.Table, sel, opts); err != nil {
+		return "", err
+	} else if changed {
+		from = "(" + inner + ") AS " + root
+		return "SELECT " + d.JSONArray(d.JSONObject(cols)) + " AS data FROM " + from, nil
+	}
 	if inner, changed, err := c.innerSelect(opts.Table, sel, opts); err != nil {
 		return "", err
 	} else if changed {
@@ -123,6 +131,66 @@ func (c *Compiler) innerSelect(t *Table, sel *SelectionSet, opts CompileOptions)
 		}
 	}
 	return inner, changed, nil
+}
+
+// distinctSelect builds the subquery that collapses a table to the first row
+// per distinct value, the Hasura `distinct_on` shape. It uses a window
+// function (`ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)`) rather than
+// `DISTINCT ON`, so it collapses on every engine the plugin supports (SQLite,
+// PostgreSQL, MySQL 8+). changed reports whether the argument was present.
+func (c *Compiler) distinctSelect(t *Table, sel *SelectionSet, opts CompileOptions) (string, bool, error) {
+	d := c.dialect
+	qi := d.QuoteIdent
+	raw, ok := sel.Args["distinct_on"]
+	if !ok {
+		return "", false, nil
+	}
+	cols := asStringSlice(raw)
+	if len(cols) == 0 {
+		return "", false, nil
+	}
+	quoted := make([]string, 0, len(cols))
+	for _, name := range cols {
+		col, ok := t.Column(name)
+		if !ok {
+			return "", false, fmt.Errorf("graphql: distinct_on names unknown column %q", name)
+		}
+		quoted = append(quoted, qi(col.Name))
+	}
+	// The row number is 1 for the first row of each distinct group. The
+	// order_by (falling back to nothing) decides which row is "first".
+	ob, err := c.orderClause(t, sel.Args["order_by"])
+	if err != nil {
+		return "", false, err
+	}
+	over := "PARTITION BY " + strings.Join(quoted, ", ")
+	if ob != "" {
+		over += " ORDER BY " + ob
+	}
+	inner := "SELECT *, ROW_NUMBER() OVER (" + over + ") AS _caddy_rn FROM " +
+		qi(t.Schema) + "." + qi(t.Name)
+	if opts.Where != nil {
+		cond, _, err := c.renderWhere(t, opts.Where, opts)
+		if err != nil {
+			return "", false, err
+		}
+		if cond != "" {
+			inner += " WHERE " + cond
+		}
+	}
+	if n, ok := sel.Args["limit"]; ok {
+		if v, ok := n.(int); ok && v > 0 {
+			*opts.Args = append(*opts.Args, v)
+			inner += " LIMIT " + d.Placeholder(len(*opts.Args))
+		}
+	}
+	if n, ok := sel.Args["offset"]; ok {
+		if v, ok := n.(int); ok && v > 0 {
+			*opts.Args = append(*opts.Args, v)
+			inner += " OFFSET " + d.Placeholder(len(*opts.Args))
+		}
+	}
+	return "SELECT * FROM (" + inner + ") WHERE _caddy_rn = 1", true, nil
 }
 
 // orderClause renders `col ASC, col2 DESC` from an order_by argument, which may
@@ -198,11 +266,11 @@ func (c *Compiler) columns(t *Table, alias string, sel *SelectionSet, opts Compi
 				return nil, fmt.Errorf("graphql: %s has no field %q", t.Qualified(), f.Name)
 			}
 			// A relationship that crosses backends cannot be a correlated
-			// subquery, and the schema leaves it out entirely, so a query
-			// naming one is a plain unknown-field error.
+			// subquery. Skip it here; the resolver stitches it in Go after
+			// the parent rows arrive.
 			if target := c.tables[strings.ToLower(rel.Table)]; target != nil &&
 				target.BackendKey != "" && t.BackendKey != "" && target.BackendKey != t.BackendKey {
-				return nil, fmt.Errorf("graphql: %s has no field %q", t.Qualified(), f.Name)
+				continue
 			}
 			sub, err := c.relationSQL(rel, t, alias, f, opts)
 			if err != nil {

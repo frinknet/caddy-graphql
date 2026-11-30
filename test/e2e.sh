@@ -19,7 +19,7 @@ trap cleanup EXIT
 
 mkdir -p "$TMP/migrations" "$TMP/migrations2" "$TMP/policy"
 cat > "$TMP/migrations/0001_init.sql" << 'SQL'
-CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, views INTEGER NOT NULL DEFAULT 0, author_id INTEGER);
 CREATE TABLE IF NOT EXISTS secrets (id INTEGER PRIMARY KEY, body TEXT);
 SQL
 # A second database on its own cluster and its own file, so a merged endpoint
@@ -30,10 +30,10 @@ SQL
 cat > "$TMP/policy/notes.yaml" << 'YAML'
 role:
   user:
-    select: [id, body]
+    select: [id, body, views, author_id]
 YAML
-# A relationship that crosses clusters: it must not reach the schema.
-cat > "$TMP/policy/authors.yaml" << 'YAML'
+# A relationship that crosses clusters: it is stitched in Go.
+cat > "$TMP/policy/shop_authors.yaml" << 'YAML'
 relationships:
   notes:
     table: app.notes
@@ -65,6 +65,7 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 			database main
 			policy   /data/policy
 			expose app.notes {
+				reads
 				writes
 			}
 		}
@@ -90,7 +91,7 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 	}
 
 	# Two clusters merged into one schema: every root field routes to the pool
-	# it came from, and a relationship that crosses pools is not in the schema.
+	# it came from, and a relationship that crosses pools is stitched in Go.
 	handle /graphql-merged {
 		graphql {
 			databases sqlite:main sqlite:other
@@ -102,6 +103,18 @@ cat > "$TMP/Caddyfile" << 'CADDY'
 				writes
 			}
 		}
+	}
+
+	# The graphql template function renders a query result server-side, so a
+	# page and the /graphql endpoint share one schema. It uses the default
+	# endpoint (the first graphql block, database main).
+	handle /page {
+		templates {
+			extensions {
+				graphql
+			}
+		}
+		respond "{{ graphql \"{ app_notes(limit: 1, order_by: {id: asc}) { body } }\" }}" 200
 	}
 
 	respond "ok" 200
@@ -140,6 +153,38 @@ check "mutation inserts" '"hello"' "$RESP"
 
 RESP=$(curl -sf -X POST -d '{"query":"{ app_notes { id body } }"}' "http://127.0.0.1:$PORT/graphql")
 check "query returns the row" '"body"' "$RESP"
+
+# _inc bumps a counter without a read-modify-write.
+RESP=$(curl -sf -X POST -d '{"query":"mutation { update_app_notes(where: {id: {_eq: 1}}, _set: {views: {_inc: 5}}) }"}' "http://127.0.0.1:$PORT/graphql")
+check "update _inc returns affected" '1' "$RESP"
+RESP=$(curl -sf -X POST -d '{"query":"{ app_notes(where: {id: {_eq: 1}}) { views } }"}' "http://127.0.0.1:$PORT/graphql")
+check "_inc bumped the counter" '"views":5' "$RESP"
+
+# distinct_on collapses to the first row per distinct author_id. Four rows
+# exist (one with a NULL author_id, two with 1, one with 2); distinct_on must
+# collapse the two author_id=1 rows into one, leaving three.
+RESP=$(curl -sf -X POST -d '{"query":"mutation { insert_app_notes_one(object: {body: \"a\", author_id: 1}) { id } }"}' "http://127.0.0.1:$PORT/graphql")
+RESP=$(curl -sf -X POST -d '{"query":"mutation { insert_app_notes_one(object: {body: \"b\", author_id: 1}) { id } }"}' "http://127.0.0.1:$PORT/graphql")
+RESP=$(curl -sf -X POST -d '{"query":"mutation { insert_app_notes_one(object: {body: \"c\", author_id: 2}) { id } }"}' "http://127.0.0.1:$PORT/graphql")
+RESP=$(curl -sf -X POST -d '{"query":"{ app_notes(distinct_on: [\"author_id\"], order_by: {id: asc}) { id } }"}' "http://127.0.0.1:$PORT/graphql")
+ROWS=$(echo "$RESP" | grep -o '"id"' | wc -l | tr -d ' ')
+if [ "$ROWS" = "3" ]; then
+	echo "  PASS: distinct_on collapses to one row per distinct value"
+	PASS=$((PASS + 1))
+else
+	echo "  FAIL: distinct_on should leave 3 rows, got $ROWS"
+	echo "    got: $RESP"
+	FAIL=$((FAIL + 1))
+fi
+RESP=$(curl -sf -X POST -d '{"query":"{ app_notes(order_by: {id: asc}) { id } }"}' "http://127.0.0.1:$PORT/graphql")
+ROWS=$(echo "$RESP" | grep -o '"id"' | wc -l | tr -d ' ')
+if [ "$ROWS" = "4" ]; then
+	echo "  PASS: without distinct_on all rows remain"
+	PASS=$((PASS + 1))
+else
+	echo "  FAIL: without distinct_on should leave 4 rows, got $ROWS"
+	FAIL=$((FAIL + 1))
+fi
 
 RESP=$(curl -sf -X POST -d '{"query":"{ app_notes { id nope } }"}' "http://127.0.0.1:$PORT/graphql")
 check "unknown field is an error" 'Cannot query field' "$RESP"
@@ -185,6 +230,10 @@ RESP=$(curl -sS -N -X POST -H 'X-Hasura-Role: user' -H 'Accept: text/event-strea
 	-d '{"query":"subscription { app_notes { id } }"}' --max-time 2 "http://127.0.0.1:$PORT/graphql-role" 2>/dev/null || true)
 check "subscription streams an SSE frame" 'event: next' "$RESP"
 
+# The graphql template function renders a query result into the page.
+RESP=$(curl -sf "http://127.0.0.1:$PORT/page")
+check "graphql template function renders a row" 'hello' "$RESP"
+
 echo ""
 echo "=== Merged backends ==="
 
@@ -207,11 +256,12 @@ fi
 
 RESP=$(curl -sf -X POST -d '{"query":"{ __type(name: \"ShopAuthors\") { fields { name } } }"}' "http://127.0.0.1:$PORT/graphql-merged")
 if echo "$RESP" | grep -q '"notes"'; then
-	echo "  FAIL: a cross-cluster relationship reached the schema"
-	FAIL=$((FAIL + 1))
-else
-	echo "  PASS: a cross-cluster relationship is not a field"
+	echo "  PASS: a cross-cluster relationship is a field (stitched)"
 	PASS=$((PASS + 1))
+else
+	echo "  FAIL: a cross-cluster relationship is missing from the schema"
+	echo "    got: $RESP"
+	FAIL=$((FAIL + 1))
 fi
 
 RESP=$(curl -sf -X POST -d '{"query":"{ shop_authors(where: {notes: {body: {_eq: \"x\"}}}) { id } }"}' "http://127.0.0.1:$PORT/graphql-merged")
