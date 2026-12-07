@@ -26,7 +26,7 @@ COPY caddy-graphql/go.mod caddy-graphql/go.sum ./
 RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
     go mod download
 
-COPY caddy-graphql . .
+COPY caddy-graphql .
 
 # pick up any newly uncommented imports
 RUN --mount=type=cache,id=gomod,target=/go/pkg/mod \
