@@ -1,10 +1,47 @@
 package graphql
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/caddyserver/caddy/v2"
 )
+
+type fakeFS struct {
+	root string
+}
+
+func (f fakeFS) Open(name string) (fs.File, error) {
+	if filepath.IsAbs(name) {
+		return os.Open(name)
+	}
+	return os.Open(filepath.Join(f.root, name))
+}
+func (f fakeFS) Stat(name string) (fs.FileInfo, error) {
+	if filepath.IsAbs(name) {
+		return os.Stat(name)
+	}
+	return os.Stat(filepath.Join(f.root, name))
+}
+func (f fakeFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if filepath.IsAbs(name) {
+		return os.ReadDir(name)
+	}
+	return os.ReadDir(filepath.Join(f.root, name))
+}
+
+type fakeFileSystems struct {
+	m map[string]fs.FS
+}
+
+func (f fakeFileSystems) Register(k string, v fs.FS) {}
+func (f fakeFileSystems) Unregister(k string)        {}
+func (f fakeFileSystems) Get(k string) (fs.FS, bool) { v, ok := f.m[k]; return v, ok }
+func (f fakeFileSystems) Default() fs.FS             { return f.m["default"] }
+
+var _ caddy.FileSystems = fakeFileSystems{}
 
 func writePolicy(t *testing.T, dir, table, body string) {
 	t.Helper()
@@ -14,7 +51,7 @@ func writePolicy(t *testing.T, dir, table, body string) {
 }
 
 func TestLoadPolicyMissingFileIsFullAccess(t *testing.T) {
-	p, err := LoadPolicy(t.TempDir(), "app.notes")
+	p, err := LoadPolicy(nil, t.TempDir(), "app.notes")
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -24,7 +61,7 @@ func TestLoadPolicyMissingFileIsFullAccess(t *testing.T) {
 }
 
 func TestLoadPolicyNoDirIsFullAccess(t *testing.T) {
-	p, err := LoadPolicy("", "app.notes")
+	p, err := LoadPolicy(nil, "", "app.notes")
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -55,7 +92,7 @@ role:
     insert:
       columns: [body]
 `)
-	p, err := LoadPolicy(dir, "app.notes")
+	p, err := LoadPolicy(nil, dir, "app.notes")
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -105,7 +142,7 @@ func TestLoadPolicyRejectsIncompleteEntries(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
 			writePolicy(t, dir, "app_notes", c.body)
-			if _, err := LoadPolicy(dir, "app.notes"); err == nil {
+			if _, err := LoadPolicy(nil, dir, "app.notes"); err == nil {
 				t.Fatal("expected an error")
 			}
 		})
@@ -115,7 +152,7 @@ func TestLoadPolicyRejectsIncompleteEntries(t *testing.T) {
 func TestLoadPolicyRejectsBadYAML(t *testing.T) {
 	dir := t.TempDir()
 	writePolicy(t, dir, "app_notes", "role: [not, a, map]\n")
-	if _, err := LoadPolicy(dir, "app.notes"); err == nil {
+	if _, err := LoadPolicy(nil, dir, "app.notes"); err == nil {
 		t.Fatal("expected an error")
 	}
 }
@@ -124,5 +161,59 @@ func TestRoleNilDeniesEverything(t *testing.T) {
 	var r *Role
 	if r.Allows("id") || r.CanInsert() || r.CanUpdate() || r.CanDelete() {
 		t.Fatal("a nil role must deny everything")
+	}
+}
+
+func TestLoadPolicyReadsFromDefaultFilesystem(t *testing.T) {
+	dir := t.TempDir()
+	writePolicy(t, dir, "app_notes", `
+role:
+  user:
+    select: [id]
+`)
+	fsyses := fakeFileSystems{m: map[string]fs.FS{"default": fakeFS{root: dir}}}
+	p, err := LoadPolicy(fsyses, dir, "app.notes")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	role, ok := p.Roles["user"]
+	if !ok || role == nil || !role.Allows("id") {
+		t.Fatalf("expected user role allowing id, got %+v", p.Roles)
+	}
+}
+
+func TestLoadPolicyReadsFromPrefixedFilesystem(t *testing.T) {
+	dir := t.TempDir()
+	writePolicy(t, dir, "app_notes", `
+role:
+  user:
+    select: [id]
+`)
+	fsyses := fakeFileSystems{m: map[string]fs.FS{"app": fakeFS{root: dir}}}
+	p, err := LoadPolicy(fsyses, "app:.", "app.notes")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	role, ok := p.Roles["user"]
+	if !ok || role == nil || !role.Allows("id") {
+		t.Fatalf("expected user role allowing id, got %+v", p.Roles)
+	}
+}
+
+func TestLoadPolicyUnknownPrefixedFilesystemErrors(t *testing.T) {
+	fsyses := fakeFileSystems{m: map[string]fs.FS{"app": fakeFS{root: t.TempDir()}}}
+	if _, err := LoadPolicy(fsyses, "nope:.", "app.notes"); err == nil {
+		t.Fatal("expected an error for unknown filesystem")
+	}
+}
+
+func TestLoadPolicyMissingFileInPrefixedFilesystemIsFullAccess(t *testing.T) {
+	fsyses := fakeFileSystems{m: map[string]fs.FS{"app": fakeFS{root: t.TempDir()}}}
+	p, err := LoadPolicy(fsyses, "app:.", "app.missing")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if p.Roles == nil {
+		t.Fatal("missing file should still yield a roles map")
 	}
 }

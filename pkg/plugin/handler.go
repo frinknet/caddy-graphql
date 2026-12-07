@@ -279,7 +279,7 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 		if _, ok := merged[key]; !ok {
 			return fmt.Errorf("graphql: exposed table %q is not in any configured database", ex.Table)
 		}
-		pol, err := graphql.LoadPolicy(m.Policy, ex.Table)
+		pol, err := graphql.LoadPolicy(ctx.FileSystems(), m.Policy, ex.Table)
 		if err != nil {
 			return err
 		}

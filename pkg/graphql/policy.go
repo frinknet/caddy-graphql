@@ -1,13 +1,68 @@
 package graphql
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/caddyserver/caddy/v2"
 	"go.yaml.in/yaml/v3"
 )
+
+// osFS is a read-only fs.FS backed by the local operating system, used as the
+// default filesystem when no Caddy filesystem registry is available.
+type osFS struct{}
+
+func (osFS) Open(name string) (fs.File, error)     { return os.Open(name) }
+func (osFS) Stat(name string) (fs.FileInfo, error) { return os.Stat(name) }
+func (osFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	return os.ReadDir(name)
+}
+func (osFS) ReadFile(name string) ([]byte, error) { return os.ReadFile(name) }
+
+var (
+	_ fs.StatFS     = (*osFS)(nil)
+	_ fs.ReadDirFS  = (*osFS)(nil)
+	_ fs.ReadFileFS = (*osFS)(nil)
+)
+
+// splitFSName splits name at the first colon into <fsname>:path. With no colon,
+// the whole name is the path and the filesystem is the default.
+func splitFSName(name string) (string, string) {
+	if i := strings.IndexByte(name, ':'); i >= 0 {
+		return name[:i], name[i+1:]
+	}
+	return "", name
+}
+
+// resolveFS resolves a <fsname>:path reference against the filesystem map.
+// Unprefixed paths use the default filesystem. Prefixed paths select the
+// registered filesystem by name.
+func resolveFS(fsysMap caddy.FileSystems, name string) (fs.FS, string, error) {
+	fsName, fsPath := splitFSName(name)
+
+	var fsys fs.FS
+	if fsName == "" {
+		if fsysMap == nil {
+			fsys = osFS{}
+		} else {
+			fsys = fsysMap.Default()
+		}
+	} else {
+		if fsysMap == nil {
+			return nil, "", fmt.Errorf("graphql: unknown filesystem %q", fsName)
+		}
+		var ok bool
+		fsys, ok = fsysMap.Get(fsName)
+		if !ok {
+			return nil, "", fmt.Errorf("graphql: unknown filesystem %q", fsName)
+		}
+	}
+	return fsys, fsPath, nil
+}
 
 // Relation is one declared relationship: a name, the remote table, and the
 // column pairs that link the two. One pair is the ordinary foreign key; more
@@ -161,15 +216,21 @@ type deleteFile struct {
 }
 
 // LoadPolicy reads one table's policy file. A missing file is not an error:
-// the table is full access for the roles the Caddyfile names.
-func LoadPolicy(dir, table string) (*TablePolicy, error) {
+// the table is full access for the roles the Caddyfile names. dir may carry a
+// <fsname>: prefix to select a registered filesystem; unprefixed paths use the
+// default filesystem.
+func LoadPolicy(fsysMap caddy.FileSystems, dir, table string) (*TablePolicy, error) {
 	if dir == "" {
 		return &TablePolicy{Roles: map[string]*Role{}}, nil
 	}
-	path := filepath.Join(dir, strings.ReplaceAll(table, ".", "_")+".yaml")
-	raw, err := os.ReadFile(path)
+	fsys, fsDir, err := resolveFS(fsysMap, dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		return nil, err
+	}
+	path := filepath.Join(fsDir, strings.ReplaceAll(table, ".", "_")+".yaml")
+	raw, err := fs.ReadFile(fsys, path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			return &TablePolicy{Roles: map[string]*Role{}}, nil
 		}
 		return nil, fmt.Errorf("graphql: policy %s: %w", path, err)
