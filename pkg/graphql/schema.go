@@ -1841,7 +1841,36 @@ func (e *Engine) insertManyResolver(t *Table, rp *Role) graphql.FieldResolveFn {
 		var affected int64
 		for _, o := range objs {
 			m, _ := o.(map[string]any)
-			res, err := e.insertResolver(t, rp)(graphql.ResolveParams{Context: p.Context, Args: map[string]any{"object": m}})
+			origCols, vals := splitObject(t, rp, m)
+			if len(origCols) == 0 {
+				affected++
+				continue
+			}
+			b := e.backendFor(t)
+			d := b.Dialect()
+			qi := d.QuoteIdent
+			// Build column list and args only for columns that have non-nil values
+			// in the GraphQL input. Columns without values (or with nil values) are
+			// omitted; the database will apply DEFAULT values automatically.
+			var filteredCols []string
+			filteredArgs := make([]any, 0, len(origCols))
+			for _, c := range origCols {
+				if v, ok := vals[c]; ok && v != nil {
+					filteredCols = append(filteredCols, c)
+					filteredArgs = append(filteredArgs, v)
+				}
+			}
+			if len(filteredCols) == 0 {
+				affected++
+				continue
+			}
+			placeholders := make([]string, len(filteredCols))
+			for i := range placeholders {
+				placeholders[i] = d.Placeholder(i + 1)
+			}
+			sql := "INSERT INTO " + qi(t.Schema) + "." + qi(t.Name) +
+				" (" + quoteList(d, filteredCols) + ") VALUES (" + strings.Join(placeholders, ", ") + ")"
+			res, err := b.Runtime().Write(p.Context, t.Schema, sql, filteredArgs, false)
 			if err != nil {
 				return nil, err
 			}
