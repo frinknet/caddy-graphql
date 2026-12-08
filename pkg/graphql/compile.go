@@ -97,7 +97,12 @@ func CompileSelect(sel *SelectionSet, opts CompileOptions, tables map[string]*Ta
 func (c *Compiler) innerSelect(t *Table, sel *SelectionSet, opts CompileOptions) (string, bool, error) {
 	d := c.dialect
 	qi := d.QuoteIdent
-	inner := "SELECT * FROM " + qi(t.Schema) + "." + qi(t.Name)
+	var sb strings.Builder
+	sb.WriteString("SELECT * FROM ")
+	sb.WriteString(qi(t.Schema))
+	sb.WriteString(".")
+	sb.WriteString(qi(t.Name))
+	inner := sb.String()
 	changed := false
 
 	if opts.Where != nil {
@@ -106,27 +111,35 @@ func (c *Compiler) innerSelect(t *Table, sel *SelectionSet, opts CompileOptions)
 			return "", false, err
 		}
 		if cond != "" {
-			inner += " WHERE " + cond
+			sb.WriteString(" WHERE ")
+			sb.WriteString(cond)
+			inner = sb.String()
 			changed = true
 		}
 	}
 	if ob, err := c.orderClause(t, sel.Args["order_by"]); err != nil {
 		return "", false, err
 	} else if ob != "" {
-		inner += " ORDER BY " + ob
+		sb.WriteString(" ORDER BY ")
+		sb.WriteString(ob)
+		inner = sb.String()
 		changed = true
 	}
 	if n, ok := sel.Args["limit"]; ok {
 		if v, ok := n.(int); ok && v > 0 {
 			*opts.Args = append(*opts.Args, v)
-			inner += " LIMIT " + d.Placeholder(len(*opts.Args))
+			sb.WriteString(" LIMIT ")
+			sb.WriteString(d.Placeholder(len(*opts.Args)))
+			inner = sb.String()
 			changed = true
 		}
 	}
 	if n, ok := sel.Args["offset"]; ok {
 		if v, ok := n.(int); ok && v > 0 {
 			*opts.Args = append(*opts.Args, v)
-			inner += " OFFSET " + d.Placeholder(len(*opts.Args))
+			sb.WriteString(" OFFSET ")
+			sb.WriteString(d.Placeholder(len(*opts.Args)))
+			inner = sb.String()
 			changed = true
 		}
 	}
@@ -163,31 +176,48 @@ func (c *Compiler) distinctSelect(t *Table, sel *SelectionSet, opts CompileOptio
 	if err != nil {
 		return "", false, err
 	}
-	over := "PARTITION BY " + strings.Join(quoted, ", ")
+	var sb strings.Builder
+	over := "PARTITION BY "
+	sb.WriteString(over)
+	sb.WriteString(strings.Join(quoted, ", "))
 	if ob != "" {
-		over += " ORDER BY " + ob
+		sb.WriteString(" ORDER BY ")
+		sb.WriteString(ob)
 	}
-	inner := "SELECT *, ROW_NUMBER() OVER (" + over + ") AS _caddy_rn FROM " +
-		qi(t.Schema) + "." + qi(t.Name)
+	over = sb.String()
+	sb.Reset()
+	sb.WriteString("SELECT *, ROW_NUMBER() OVER (")
+	sb.WriteString(over)
+	sb.WriteString(") AS _caddy_rn FROM ")
+	sb.WriteString(qi(t.Schema))
+	sb.WriteString(".")
+	sb.WriteString(qi(t.Name))
+	inner := sb.String()
 	if opts.Where != nil {
 		cond, _, err := c.renderWhere(t, opts.Where, opts)
 		if err != nil {
 			return "", false, err
 		}
 		if cond != "" {
-			inner += " WHERE " + cond
+			sb.WriteString(" WHERE ")
+			sb.WriteString(cond)
+			inner = sb.String()
 		}
 	}
 	if n, ok := sel.Args["limit"]; ok {
 		if v, ok := n.(int); ok && v > 0 {
 			*opts.Args = append(*opts.Args, v)
-			inner += " LIMIT " + d.Placeholder(len(*opts.Args))
+			sb.WriteString(" LIMIT ")
+			sb.WriteString(d.Placeholder(len(*opts.Args)))
+			inner = sb.String()
 		}
 	}
 	if n, ok := sel.Args["offset"]; ok {
 		if v, ok := n.(int); ok && v > 0 {
 			*opts.Args = append(*opts.Args, v)
-			inner += " OFFSET " + d.Placeholder(len(*opts.Args))
+			sb.WriteString(" OFFSET ")
+			sb.WriteString(d.Placeholder(len(*opts.Args)))
+			inner = sb.String()
 		}
 	}
 	return "SELECT * FROM (" + inner + ") WHERE _caddy_rn = 1", true, nil
@@ -225,7 +255,14 @@ func (c *Compiler) orderClause(t *Table, arg any) (string, error) {
 			}
 		}
 	}
-	return strings.Join(parts, ", "), nil
+	var sb strings.Builder
+	for i, part := range parts {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(part)
+	}
+	return sb.String(), nil
 }
 
 func (c *Compiler) freshAlias() string {
@@ -321,7 +358,14 @@ func (c *Compiler) renderWhere(t *Table, where map[string]any, opts CompileOptio
 	if cond != "" {
 		parts = append(parts, cond)
 	}
-	return strings.Join(parts, " AND "), args, nil
+	var sb strings.Builder
+	for i, part := range parts {
+		if i > 0 {
+			sb.WriteString(" AND ")
+		}
+		sb.WriteString(part)
+	}
+	return sb.String(), args, nil
 }
 
 func condAnd(sub string) string {
