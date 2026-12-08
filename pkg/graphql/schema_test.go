@@ -479,7 +479,7 @@ func TestActionCannotWidenRole(t *testing.T) {
 	res := graphql.Do(graphql.Params{
 		Schema:        s,
 		RequestString: `{ notes { id } }`,
-		Context:       WithClaims(context.Background(), map[string]any{"x-hasura-role": "anonymous"}),
+		Context:       WithClaims(context.Background(), map[string]any{"x-graphql-role": "anonymous"}),
 	})
 	if len(res.Errors) == 0 {
 		t.Fatalf("the action ran for a role that reads nothing: %v", res.Data)

@@ -1,9 +1,9 @@
 package graphql
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -43,10 +43,42 @@ type Compiler struct {
 const maxDepth = 8
 
 // selectionKey returns a deterministic cache key for the selection set's args.
-// Using json.Marshal ensures deterministic output regardless of Go map iteration order.
+// Sorts map keys to ensure deterministic output regardless of Go map iteration order,
+// without allocating via json.Marshal.
 func selectionKey(args map[string]any) string {
-	b, _ := json.Marshal(args)
-	return string(b)
+	var keys []string
+	for k := range args {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte('|')
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		v := args[k]
+		switch av := v.(type) {
+		case string:
+			b.WriteString(av)
+		case int:
+			b.WriteString(strconv.Itoa(av))
+		case float64:
+			b.WriteString(fmt.Sprintf("%g", av))
+		case bool:
+			if av {
+				b.WriteString("true")
+			} else {
+				b.WriteString("false")
+			}
+		case nil:
+			b.WriteString("null")
+		default:
+			b.WriteString(fmt.Sprintf("%v", av))
+		}
+	}
+	return b.String()
 }
 
 // SelectionSet is one parsed selection: the fields asked for, with aliases.
@@ -104,7 +136,7 @@ func CompileSelect(sel *SelectionSet, opts CompileOptions, tables map[string]*Ta
 
 // CompileBind returns a function that appends the bind arguments for sel in
 // the same order CompileSelect would bind them, without building any SQL.
-// claims are the request's x-hasura claims; args receives the bound values in
+// claims are the request's x-graphql claims; args receives the bound values in
 // placeholder order. For the same (sel, opts), CompileBind produces the same
 // args as CompileSelect, so a compiled statement can be cached and re-bound
 // per request instead of recompiled.

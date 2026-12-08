@@ -431,7 +431,7 @@ func (e *Engine) actionResolver(a Action, doc *actionDoc) graphql.FieldResolveFn
 		if p.Context == nil {
 			p.Context = context.Background()
 		}
-		role, _ := claims(p.Context)["x-hasura-role"].(string)
+		role, _ := claims(p.Context)["x-graphql-role"].(string)
 		schema, err := e.Schema(role)
 		if err != nil {
 			return nil, err

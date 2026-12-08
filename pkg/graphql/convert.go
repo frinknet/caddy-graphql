@@ -320,14 +320,14 @@ func literalValue(v ast.Value) any {
 	}
 }
 
-// resolveSessionVar resolves a bare `x-hasura-*` word from the request's
+// resolveSessionVar resolves a bare `x-graphql-*` word from the request's
 // claims, so a policy filter is per request.
 func resolveSessionVar(v any, claims map[string]any) any {
 	s, ok := v.(string)
 	if !ok {
 		return v
 	}
-	if strings.HasPrefix(strings.ToLower(s), "x-hasura-") {
+	if strings.HasPrefix(strings.ToLower(s), "x-graphql-") {
 		return claims[strings.ToLower(s)]
 	}
 	return v

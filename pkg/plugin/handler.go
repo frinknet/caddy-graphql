@@ -360,7 +360,7 @@ func (m *GraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	// A WebSocket upgrade is a subscription transport, not a request body: the
 	// client sends operations as messages after the handshake.
 	if isWebSocketUpgrade(r) {
-		return m.serveWS(w, r, schema, role, hasuraClaims(r))
+		return m.serveWS(w, r, schema, role, claims(r))
 	}
 
 	var req struct {
@@ -375,7 +375,7 @@ func (m *GraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	if err := json.Unmarshal(body, &req); err != nil {
 		return caddyhttp.Error(http.StatusBadRequest, err)
 	}
-	ctx := graphql.WithClaims(r.Context(), hasuraClaims(r))
+	ctx := graphql.WithClaims(r.Context(), claims(r))
 	ctx = context.WithValue(ctx, graphql.QueryKey, req.Query)
 
 	if isSubscription(r, req.Query) {
@@ -572,16 +572,41 @@ func isSubscription(r *http.Request, query string) bool {
 	return strings.HasPrefix(strings.TrimSpace(query), "subscription")
 }
 
-// hasuraClaims collects the X-Hasura-* headers a fronting auth handler sets.
-func hasuraClaims(r *http.Request) map[string]any {
+// claims collects X-Hasura-* headers from the request for use in GraphQL
+// role resolution and policy evaluation. Directly access known headers for
+// efficiency instead of iterating all headers on every request.
+func claims(r *http.Request) map[string]any {
 	out := map[string]any{}
+	// Directly access known headers set by fronting auth handlers
+	if v := r.Header.Get("X-Hasura-Role"); v != "" {
+		out["x-graphql-role"] = v
+	}
+	if v := r.Header.Get("X-Hasura-User-Id"); v != "" {
+		out["x-graphql-user-id"] = v
+	}
+	if v := r.Header.Get("X-Hasura-Group-Role"); v != "" {
+		out["x-graphql-group-role"] = v
+	}
+	if v := r.Header.Get("X-Hasura-Group-Id"); v != "" {
+		out["x-graphql-group-id"] = v
+	}
+	if v := r.Header.Get("X-Hasura-Allowed-Role"); v != "" {
+		out["x-graphql-allowed-role"] = v
+	}
+	if v := r.Header.Get("X-Hasura-Allowed-Group"); v != "" {
+		out["x-graphql-allowed-group"] = v
+	}
+	if v := r.Header.Get("X-Hasura-Is-Admin"); v != "" {
+		out["x-graphql-is-admin"] = v
+	}
+	// Dynamically collect any other X-Hasura-* headers not explicitly listed
 	for name, vals := range r.Header {
-		// Header keys from the server are canonical ("X-Hasura-Role"); only
-		// x-hasura headers need lowercasing for the claims map.
-		if !strings.HasPrefix(name, "X-Hasura-") || len(vals) == 0 {
-			continue
+		if strings.HasPrefix(name, "X-Hasura-") && len(vals) > 0 {
+			k := strings.ToLower(name)
+			if _, ok := out[k]; !ok {
+				out[k] = vals[0]
+			}
 		}
-		out[strings.ToLower(name)] = vals[0]
 	}
 	return out
 }

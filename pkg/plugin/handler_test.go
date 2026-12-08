@@ -87,12 +87,12 @@ func TestHasuraClaims(t *testing.T) {
 	req.Header.Set("X-Hasura-Role", "user")
 	req.Header.Set("X-Hasura-User-Id", "7")
 	req.Header.Set("Authorization", "Bearer x")
-	claims := hasuraClaims(req)
-	if claims["x-hasura-role"] != "user" || claims["x-hasura-user-id"] != "7" {
+	claims := claims(req)
+	if claims["x-graphql-role"] != "user" || claims["x-graphql-user-id"] != "7" {
 		t.Fatalf("claims = %v", claims)
 	}
 	if _, ok := claims["authorization"]; ok {
-		t.Error("only x-hasura-* headers are claims")
+		t.Error("only x-graphql-* headers are claims")
 	}
 }
 
