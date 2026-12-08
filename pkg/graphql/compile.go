@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // CompileOptions carries what the compiler needs that is not part of the
@@ -30,10 +31,12 @@ func (o CompileOptions) dialect() Dialect {
 // the whole nested result as one JSON value. There is no per-row query: every
 // relationship becomes a correlated subquery in the same statement.
 type Compiler struct {
-	tables  map[string]*Table
-	dialect Dialect
-	alias   int
-	depth   int
+	tables      map[string]*Table
+	dialect     Dialect
+	alias       int
+	depth       int
+	compiledCache sync.Map // cache: key="table:selection_hash" -> string (compiled SQL)
+	bindCache   sync.Map // cache: key="table:bind_hash" -> func(map[string]any, *[]any)
 }
 
 const maxDepth = 8
@@ -101,7 +104,14 @@ func CompileBind(sel *SelectionSet, opts CompileOptions, tables map[string]*Tabl
 	d := opts.dialect()
 	qi := d.QuoteIdent
 	c := &Compiler{tables: tables, dialect: d}
-	return func(claims map[string]any, args *[]any) {
+
+	// check cache first
+	bindKey := opts.Table.Qualified() + ":" + fmt.Sprintf("%v", sel.Args)
+	if cached, ok := c.bindCache.Load(bindKey); ok {
+		return cached.(func(map[string]any, *[]any))
+	}
+
+	bind := func(claims map[string]any, args *[]any) {
 		// 1. columns() binds nested relation where + limit/offset args, in
 		//    field order, skipping cross-backend relations.
 		for _, f := range sel.Fields {
@@ -131,12 +141,21 @@ func CompileBind(sel *SelectionSet, opts CompileOptions, tables map[string]*Tabl
 		}
 		c.limitOffset(sel.Args, args)
 	}
+	// store in cache
+	c.bindCache.Store(bindKey, bind)
+	return bind
 }
 
 // innerSelect builds the `SELECT * FROM table [WHERE ...] [ORDER BY ...] [LIMIT n]
 // [OFFSET n]` that feeds the aggregation, so limit/offset/order apply to the
 // rows, not the array. changed reports whether anything was added.
 func (c *Compiler) innerSelect(t *Table, sel *SelectionSet, opts CompileOptions) (string, bool, error) {
+	// check cache first
+	cacheKey := t.Qualified() + ":" + fmt.Sprintf("%v", sel.Args)
+	if cached, ok := c.compiledCache.Load(cacheKey); ok {
+		// return cached SQL; args accumulation continues as normal below
+		return cached.(string), true, nil
+	}
 	d := c.dialect
 	qi := d.QuoteIdent
 	var sb strings.Builder
@@ -185,6 +204,8 @@ func (c *Compiler) innerSelect(t *Table, sel *SelectionSet, opts CompileOptions)
 			changed = true
 		}
 	}
+	// store in cache
+	c.compiledCache.Store(cacheKey, inner)
 	return inner, changed, nil
 }
 
@@ -194,6 +215,11 @@ func (c *Compiler) innerSelect(t *Table, sel *SelectionSet, opts CompileOptions)
 // `DISTINCT ON`, so it collapses on every engine the plugin supports (SQLite,
 // PostgreSQL, MySQL 8+). changed reports whether the argument was present.
 func (c *Compiler) distinctSelect(t *Table, sel *SelectionSet, opts CompileOptions) (string, bool, error) {
+	// check cache first
+	cacheKey := t.Qualified() + ":" + fmt.Sprintf("%v", sel.Args)
+	if cached, ok := c.compiledCache.Load(cacheKey); ok {
+		return cached.(string), true, nil
+	}
 	d := c.dialect
 	qi := d.QuoteIdent
 	raw, ok := sel.Args["distinct_on"]
@@ -262,6 +288,8 @@ func (c *Compiler) distinctSelect(t *Table, sel *SelectionSet, opts CompileOptio
 			inner = sb.String()
 		}
 	}
+	// store in cache
+	c.compiledCache.Store(cacheKey, inner)
 	return "SELECT * FROM (" + inner + ") WHERE _caddy_rn = 1", true, nil
 }
 
