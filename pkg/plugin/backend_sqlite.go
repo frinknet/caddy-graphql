@@ -36,7 +36,7 @@ type clusterRuntime struct {
 }
 
 func (r *clusterRuntime) Query(ctx context.Context, sqlText string, args []any) ([]map[string]any, error) {
-	return r.cluster.QueryDirect(ctx, sqlText, args)
+	return r.cluster.QueryCached(ctx, sqlText, args)
 }
 
 func (r *clusterRuntime) Write(ctx context.Context, schema, sqlText string, args []any, returnsRows bool) (*graphql.BatchResult, error) {
