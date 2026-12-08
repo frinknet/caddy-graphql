@@ -129,7 +129,7 @@ type Engine struct {
 	Logger *zap.Logger
 
 	mu      sync.Mutex
-	schemas map[string]graphql.Schema
+	schemas sync.Map
 
 	// actionDocs holds each action's parsed document, keyed by action name.
 	// Built once in prepare, read by every role's schema build.
@@ -184,19 +184,14 @@ func (e *Engine) backendKey(t *Table) string {
 
 // Schema returns the schema for a role, building it on first use.
 func (e *Engine) Schema(role string) (graphql.Schema, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if s, ok := e.schemas[role]; ok {
-		return s, nil
+	if s, ok := e.schemas.Load(role); ok {
+		return s.(graphql.Schema), nil
 	}
 	s, err := e.build(role)
 	if err != nil {
 		return graphql.Schema{}, err
 	}
-	if e.schemas == nil {
-		e.schemas = map[string]graphql.Schema{}
-	}
-	e.schemas[role] = s
+	e.schemas.Store(role, s)
 	return s, nil
 }
 

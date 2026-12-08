@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -15,6 +16,8 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	gql "github.com/graphql-go/graphql"
+	"github.com/graphql-go/graphql/language/ast"
+	"github.com/graphql-go/graphql/language/parser"
 	"go.uber.org/zap"
 
 	"github.com/frinknet/caddy-graphql/pkg/graphql"
@@ -47,6 +50,10 @@ type GraphQL struct {
 	engine *graphql.Engine
 	client *http.Client
 	log    *zap.Logger
+
+	// docCache holds parsed GraphQL documents keyed by query string, so
+	// repeated queries skip the parse step (gql.Do re-parses every call).
+	docCache sync.Map
 }
 
 // Remote is a stitched remote schema: its root fields merge into the local one.
@@ -364,12 +371,19 @@ func (m *GraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	if isSubscription(r, req.Query) {
 		return m.serveSSE(w, schema, req, ctx)
 	}
-	res := gql.Do(gql.Params{
-		Schema:         schema,
-		RequestString:  req.Query,
-		VariableValues: req.Variables,
-		OperationName:  req.OperationName,
-		Context:        ctx,
+	doc, err := m.parseDoc(req.Query)
+	if err != nil {
+		return caddyhttp.Error(http.StatusBadRequest, err)
+	}
+	if vr := gql.ValidateDocument(&schema, doc, nil); !vr.IsValid {
+		return caddyhttp.Error(http.StatusBadRequest, fmt.Errorf("graphql: %v", vr.Errors))
+	}
+	res := gql.Execute(gql.ExecuteParams{
+		Schema:        schema,
+		AST:           doc,
+		OperationName: req.OperationName,
+		Args:          req.Variables,
+		Context:       ctx,
 	})
 	w.Header().Set("Content-Type", "application/json")
 	data, err := json.Marshal(res)
@@ -555,12 +569,30 @@ func isSubscription(r *http.Request, query string) bool {
 func hasuraClaims(r *http.Request) map[string]any {
 	out := map[string]any{}
 	for name, vals := range r.Header {
-		lower := strings.ToLower(name)
-		if strings.HasPrefix(lower, "x-hasura-") && len(vals) > 0 {
-			out[lower] = vals[0]
+		// Header keys from the server are canonical ("X-Hasura-Role"); only
+		// x-hasura headers need lowercasing for the claims map.
+		if !strings.HasPrefix(name, "X-Hasura-") || len(vals) == 0 {
+			continue
 		}
+		out[strings.ToLower(name)] = vals[0]
 	}
 	return out
+}
+
+// parseDoc returns the parsed document for a query, cached so repeated queries
+// skip the parse step. gql.Do re-parses and re-validates on every call; parsing
+// is the dominant per-request cost, so the document is keyed by query string
+// and validated against the current schema at execution time.
+func (m *GraphQL) parseDoc(query string) (*ast.Document, error) {
+	if d, ok := m.docCache.Load(query); ok {
+		return d.(*ast.Document), nil
+	}
+	doc, err := parser.Parse(parser.ParseParams{Source: query})
+	if err != nil {
+		return nil, err
+	}
+	m.docCache.Store(query, doc)
+	return doc, nil
 }
 
 // schemaOf splits `schema.table` into the schema half.
