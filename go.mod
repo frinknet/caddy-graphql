@@ -6,7 +6,7 @@ require (
 	github.com/caddyserver/caddy/v2 v2.11.9
 	github.com/coder/websocket v1.8.15
 	github.com/frinknet/caddy-relay v1.0.6
-	github.com/frinknet/caddy-sqlite v1.1.2
+	github.com/frinknet/caddy-sqlite v1.1.8
 	github.com/graphql-go/graphql v0.8.1
 	go.uber.org/zap v1.28.0
 	go.yaml.in/yaml/v3 v3.0.5
