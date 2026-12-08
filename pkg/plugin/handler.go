@@ -51,9 +51,18 @@ type GraphQL struct {
 	client *http.Client
 	log    *zap.Logger
 
-	// docCache holds parsed GraphQL documents keyed by query string, so
-	// repeated queries skip the parse step (gql.Do re-parses every call).
+	// docCache holds parsed and validated GraphQL documents keyed by
+	// "query\x00role", so repeated queries skip both the parse and validate
+	// steps (gql.Do re-parses and re-validates every call). The schema is
+	// fixed after provisioning, so a (query, role) pair's validation result
+	// is stable.
 	docCache sync.Map
+}
+
+// cachedDoc pairs a parsed document with its validation error (nil when valid).
+type cachedDoc struct {
+	doc  *ast.Document
+	valErr error
 }
 
 // Remote is a stitched remote schema: its root fields merge into the local one.
@@ -351,7 +360,7 @@ func (m *GraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	// A WebSocket upgrade is a subscription transport, not a request body: the
 	// client sends operations as messages after the handshake.
 	if isWebSocketUpgrade(r) {
-		return m.serveWS(w, r, schema, hasuraClaims(r))
+		return m.serveWS(w, r, schema, role, hasuraClaims(r))
 	}
 
 	var req struct {
@@ -371,12 +380,9 @@ func (m *GraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	if isSubscription(r, req.Query) {
 		return m.serveSSE(w, schema, req, ctx)
 	}
-	doc, err := m.parseDoc(req.Query)
+	doc, err := m.parseAndValidate(req.Query, role, &schema)
 	if err != nil {
 		return caddyhttp.Error(http.StatusBadRequest, err)
-	}
-	if vr := gql.ValidateDocument(&schema, doc, nil); !vr.IsValid {
-		return caddyhttp.Error(http.StatusBadRequest, fmt.Errorf("graphql: %v", vr.Errors))
 	}
 	res := gql.Execute(gql.ExecuteParams{
 		Schema:        schema,
@@ -532,9 +538,9 @@ func (m *GraphQL) serveSSE(w http.ResponseWriter, schema gql.Schema, req graphQL
 	// Caddy's writer does not implement http.Flusher directly; the response
 	// controller reaches the underlying one.
 	ctrl := http.NewResponseController(w)
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
+w.Header().Set("Content-Type", "text/event-stream")
+w.Header().Set("Cache-Control", "no-cache")
+w.Header().Set("Connection", "keep-alive")
 
 	events := gql.Subscribe(gql.Params{
 		Schema:         schema,
@@ -579,19 +585,31 @@ func hasuraClaims(r *http.Request) map[string]any {
 	return out
 }
 
-// parseDoc returns the parsed document for a query, cached so repeated queries
-// skip the parse step. gql.Do re-parses and re-validates on every call; parsing
-// is the dominant per-request cost, so the document is keyed by query string
-// and validated against the current schema at execution time.
-func (m *GraphQL) parseDoc(query string) (*ast.Document, error) {
-	if d, ok := m.docCache.Load(query); ok {
-		return d.(*ast.Document), nil
+// parseAndValidate parses and validates a query once per (query, role) pair,
+// caching the result so repeated requests skip both steps. The schema is fixed
+// after provisioning, so validation is stable for a given role.
+func (m *GraphQL) parseAndValidate(query, role string, schema *gql.Schema) (*ast.Document, error) {
+	key := query + "\x00" + role
+	if c, ok := m.docCache.Load(key); ok {
+		cd := c.(*cachedDoc)
+		if cd.valErr != nil {
+			return nil, cd.valErr
+		}
+		return cd.doc, nil
 	}
 	doc, err := parser.Parse(parser.ParseParams{Source: query})
 	if err != nil {
 		return nil, err
 	}
-	m.docCache.Store(query, doc)
+	vr := gql.ValidateDocument(schema, doc, nil)
+	var valErr error
+	if !vr.IsValid {
+		valErr = fmt.Errorf("graphql: %v", vr.Errors)
+	}
+	m.docCache.Store(key, &cachedDoc{doc: doc, valErr: valErr})
+	if valErr != nil {
+		return nil, valErr
+	}
 	return doc, nil
 }
 

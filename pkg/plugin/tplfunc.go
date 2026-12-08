@@ -9,6 +9,8 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	gql "github.com/graphql-go/graphql"
+	"github.com/graphql-go/graphql/language/ast"
+	"github.com/graphql-go/graphql/language/parser"
 
 	"github.com/frinknet/caddy-graphql/pkg/graphql"
 )
@@ -69,6 +71,10 @@ type TemplateFuncs struct {
 	Database string `json:"database,omitempty"`
 
 	key string
+
+	// docCache holds parsed and validated GraphQL documents keyed by
+	// "query\x00role", so repeated template renders skip both steps.
+	docCache sync.Map
 }
 
 func (*TemplateFuncs) CaddyModule() caddy.ModuleInfo {
@@ -118,14 +124,14 @@ func (t *TemplateFuncs) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 // CustomTemplateFunctions exposes `graphql` to every template this module is
 // wired into.
-func (t TemplateFuncs) CustomTemplateFunctions() template.FuncMap {
+func (t *TemplateFuncs) CustomTemplateFunctions() template.FuncMap {
 	return template.FuncMap{"graphql": t.funcGraphql}
 }
 
 // funcGraphql runs query (a GraphQL operation string) with optional variables
 // and returns the result's data map. A failed operation returns an error, which
 // the templates handler turns into a 500.
-func (t TemplateFuncs) funcGraphql(query string, vars ...any) (any, error) {
+func (t *TemplateFuncs) funcGraphql(query string, vars ...any) (any, error) {
 	ep, ok := lookupEndpoint(t.key)
 	if !ok {
 		return nil, fmt.Errorf("graphql: no graphql endpoint configured for %q", t.key)
@@ -138,16 +144,47 @@ func (t TemplateFuncs) funcGraphql(query string, vars ...any) (any, error) {
 	if len(vars) > 0 {
 		variableValues, _ = vars[0].(map[string]any)
 	}
-	res := gql.Do(gql.Params{
-		Schema:         schema,
-		RequestString:  query,
-		VariableValues: variableValues,
-		Context:        context.Background(),
+	doc, err := t.parseAndValidate(query, ep.role, &schema)
+	if err != nil {
+		return nil, err
+	}
+	res := gql.Execute(gql.ExecuteParams{
+		Schema:       schema,
+		AST:          doc,
+		Args:         variableValues,
+		Context:      context.Background(),
 	})
 	if len(res.Errors) > 0 {
 		return nil, res.Errors[0]
 	}
 	return res.Data, nil
+}
+
+// parseAndValidate parses and validates a query once per (query, role) pair,
+// caching the result so repeated template renders skip both steps.
+func (t *TemplateFuncs) parseAndValidate(query, role string, schema *gql.Schema) (*ast.Document, error) {
+	key := query + "\x00" + role
+	if c, ok := t.docCache.Load(key); ok {
+		cd := c.(*cachedDoc)
+		if cd.valErr != nil {
+			return nil, cd.valErr
+		}
+		return cd.doc, nil
+	}
+	doc, err := parser.Parse(parser.ParseParams{Source: query})
+	if err != nil {
+		return nil, err
+	}
+	vr := gql.ValidateDocument(schema, doc, nil)
+	var valErr error
+	if !vr.IsValid {
+		valErr = fmt.Errorf("graphql: %v", vr.Errors)
+	}
+	t.docCache.Store(key, &cachedDoc{doc: doc, valErr: valErr})
+	if valErr != nil {
+		return nil, valErr
+	}
+	return doc, nil
 }
 
 var (

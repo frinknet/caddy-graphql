@@ -261,7 +261,7 @@ docker run -d --name "$NAME" \
 	"$IMAGE" run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
 
 for i in 1 2 3 4 5 6 7 8 9 10; do
-	if curl -sf "http://127.0.0.1:$PORT/"; then
+	if curl -sf -o /dev/null "http://127.0.0.1:$PORT/"; then
 		break
 	fi
 	sleep 1

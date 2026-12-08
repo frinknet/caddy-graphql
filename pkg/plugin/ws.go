@@ -28,7 +28,7 @@ func isWebSocketUpgrade(r *http.Request) bool {
 // graphql-ws subprotocol the standard clients use. SSE stays available for
 // clients that prefer it; this is the standards-compatible path. The Caddy
 // hijack unwrap is reused from caddy-relay rather than duplicated.
-func (m *GraphQL) serveWS(w http.ResponseWriter, r *http.Request, schema gql.Schema, claims map[string]any) error {
+func (m *GraphQL) serveWS(w http.ResponseWriter, r *http.Request, schema gql.Schema, role string, claims map[string]any) error {
 	c, err := websocket.Accept(relayws.UpgradeWriter(w), r, &websocket.AcceptOptions{Subprotocols: wsSubprotocols})
 	if err != nil {
 		return err
@@ -75,7 +75,7 @@ func (m *GraphQL) serveWS(w http.ResponseWriter, r *http.Request, schema gql.Sch
 			mu.Lock()
 			cancels[msg.ID] = cancel
 			mu.Unlock()
-			go m.runWSOp(schema, sctx, cancel, msg.ID, p, write, &mu, cancels)
+			go m.runWSOp(schema, sctx, cancel, msg.ID, p, role, write, &mu, cancels)
 		case "stop", "complete":
 			mu.Lock()
 			if cancel, ok := cancels[msg.ID]; ok {
@@ -89,26 +89,40 @@ func (m *GraphQL) serveWS(w http.ResponseWriter, r *http.Request, schema gql.Sch
 	return nil
 }
 
-func (m *GraphQL) runWSOp(schema gql.Schema, ctx context.Context, cancel context.CancelFunc, id string, p graphQLRequest, write func(any) error, mu *sync.Mutex, cancels map[string]context.CancelFunc) {
+func (m *GraphQL) runWSOp(schema gql.Schema, ctx context.Context, cancel context.CancelFunc, id string, p graphQLRequest, role string, write func(any) error, mu *sync.Mutex, cancels map[string]context.CancelFunc) {
 	defer func() {
 		mu.Lock()
 		delete(cancels, id)
 		mu.Unlock()
 		cancel()
 	}()
+	doc, err := m.parseAndValidate(p.Query, role, &schema)
+	if err != nil {
+		_ = write(map[string]any{"type": "next", "id": id, "payload": map[string]any{"errors": []string{err.Error()}}})
+		_ = write(map[string]any{"type": "complete", "id": id})
+		return
+	}
 	if isSubscriptionQuery(p.Query) {
+		// Subscribe has no AST field; it re-parses per stream start (acceptable
+		// since a subscription is a long-lived stream, not a per-message cost).
 		for res := range gql.Subscribe(gql.Params{
-			Schema: schema, RequestString: p.Query, VariableValues: p.Variables,
-			OperationName: p.OperationName, Context: ctx,
+			Schema:         schema,
+			RequestString:  p.Query,
+			VariableValues: p.Variables,
+			OperationName:  p.OperationName,
+			Context:        ctx,
 		}) {
 			if err := write(map[string]any{"type": "next", "id": id, "payload": res}); err != nil {
 				return
 			}
 		}
 	} else {
-		res := gql.Do(gql.Params{
-			Schema: schema, RequestString: p.Query, VariableValues: p.Variables,
-			OperationName: p.OperationName, Context: ctx,
+		res := gql.Execute(gql.ExecuteParams{
+			Schema:       schema,
+			AST:          doc,
+			OperationName: p.OperationName,
+			Args:         p.Variables,
+			Context:      ctx,
 		})
 		_ = write(map[string]any{"type": "next", "id": id, "payload": res})
 	}
