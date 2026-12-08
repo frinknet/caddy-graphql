@@ -91,6 +91,48 @@ func CompileSelect(sel *SelectionSet, opts CompileOptions, tables map[string]*Ta
 	return sql, nil
 }
 
+// CompileBind returns a function that appends the bind arguments for sel in
+// the same order CompileSelect would bind them, without building any SQL.
+// claims are the request's x-hasura claims; args receives the bound values in
+// placeholder order. For the same (sel, opts), CompileBind produces the same
+// args as CompileSelect, so a compiled statement can be cached and re-bound
+// per request instead of recompiled.
+func CompileBind(sel *SelectionSet, opts CompileOptions, tables map[string]*Table) func(map[string]any, *[]any) {
+	d := opts.dialect()
+	qi := d.QuoteIdent
+	c := &Compiler{tables: tables, dialect: d}
+	return func(claims map[string]any, args *[]any) {
+		// 1. columns() binds nested relation where + limit/offset args, in
+		//    field order, skipping cross-backend relations.
+		for _, f := range sel.Fields {
+			if f.Select == nil {
+				continue
+			}
+			rel, ok := c.relation(opts.Policy, opts.Table, f.Name)
+			if !ok {
+				continue
+			}
+			target := tables[strings.ToLower(rel.Table)]
+			if target == nil || target.BackendKey != opts.Table.BackendKey {
+				continue
+			}
+			if w := asMap(f.Args["where"]); w != nil {
+				renderWhere(d, qi, w, claims, args)
+			}
+			c.limitOffset(f.Args, args)
+		}
+		// 2. innerSelect/distinctSelect bind the top-level where (if any) and
+		//    the top-level limit/offset. Both compile paths bind the same
+		//    things, so replaying them matches either.
+		if opts.Where != nil {
+			c.renderWhere(opts.Table, opts.Where, CompileOptions{
+				Table: opts.Table, Policy: opts.Policy, Claims: claims, Args: args,
+			})
+		}
+		c.limitOffset(sel.Args, args)
+	}
+}
+
 // innerSelect builds the `SELECT * FROM table [WHERE ...] [ORDER BY ...] [LIMIT n]
 // [OFFSET n]` that feeds the aggregation, so limit/offset/order apply to the
 // rows, not the array. changed reports whether anything was added.

@@ -101,6 +101,15 @@ type claimsKeyType struct{}
 
 var claimsKey = claimsKeyType{}
 
+// queryKey carries the raw GraphQL query string through the request context,
+// so resolvers can cache compiled SQL statements by (query, role) instead of
+// recompiling them on every request.
+type queryKeyType struct{}
+
+// QueryKey is exported so the handler can stash the request's query in the
+// context before execution.
+var QueryKey = queryKeyType{}
+
 func timeAfter(d time.Duration) <-chan time.Time { return time.After(d) }
 
 // Expose is one `expose` block: the table and the roles that may read and
@@ -143,6 +152,20 @@ type Engine struct {
 	setScalarCache map[string]*graphql.Scalar
 	aggCache       map[string]*graphql.Object
 	enumCache      map[string]*graphql.Enum
+
+	// StmtCache holds compiled SQL statements keyed by "query\x00role", so a
+	// repeated query skips CompileSelect entirely (the app-layer equivalent of
+	// a prepared statement). The schema is fixed after provisioning, so a
+	// (query, role) pair's compiled statement is stable.
+	StmtCache sync.Map
+}
+
+// compiledStmt pairs a compiled SQL statement with the function that rebinds
+// per-request argument values (where filters, limit, offset) in placeholder
+// order, so the same statement can be re-executed with new variables.
+type compiledStmt struct {
+	sql  string
+	bind func(claims map[string]any, args *[]any)
 }
 
 func (e *Engine) dialect() Dialect {
@@ -1333,15 +1356,40 @@ func (e *Engine) selectResolver(t *Table, pol *TablePolicy, role string) graphql
 			return nil, err
 		}
 		sel = e.augmentForStitching(t, pol, sel)
-		var args []any
 		b := e.backendFor(t)
-		sql, err := CompileSelect(sel, CompileOptions{
-			Table: t, Policy: pol, Role: role, Claims: claims(p.Context), Dialect: b.Dialect(),
-			Where: asMap(p.Args["where"]), Args: &args,
-		}, e.Tables)
-		if err != nil {
-			return nil, err
+		query, _ := p.Context.Value(QueryKey).(string)
+		key := t.Qualified() + "\x00" + query + "\x00" + role
+		var cs *compiledStmt
+		if c, ok := e.StmtCache.Load(key); ok {
+			cs = c.(*compiledStmt)
 		}
+		var sql string
+		var bind func(map[string]any, *[]any)
+		var args []any
+		if cs != nil {
+			// Cache hit: reuse the compiled statement; only rebind the
+			// per-request argument values (where filters, limit, offset).
+			sql = cs.sql
+			bind = cs.bind
+		} else {
+			// Cache miss: compile once, then cache the statement plus a bind
+			// function so later requests skip CompileSelect entirely.
+			var compileArgs []any
+			var err error
+			sql, err = CompileSelect(sel, CompileOptions{
+				Table: t, Policy: pol, Role: role, Claims: claims(p.Context), Dialect: b.Dialect(),
+				Where: asMap(p.Args["where"]), Args: &compileArgs,
+			}, e.Tables)
+			if err != nil {
+				return nil, err
+			}
+			bind = CompileBind(sel, CompileOptions{
+				Table: t, Policy: pol, Where: asMap(p.Args["where"]), Dialect: b.Dialect(),
+			}, e.Tables)
+			cs = &compiledStmt{sql: sql, bind: bind}
+			e.StmtCache.Store(key, cs)
+		}
+		bind(claims(p.Context), &args)
 		rows, err := b.Runtime().Query(p.Context, sql, args)
 		if err != nil {
 			return nil, err

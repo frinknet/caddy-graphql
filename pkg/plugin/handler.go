@@ -376,6 +376,7 @@ func (m *GraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		return caddyhttp.Error(http.StatusBadRequest, err)
 	}
 	ctx := graphql.WithClaims(r.Context(), hasuraClaims(r))
+	ctx = context.WithValue(ctx, graphql.QueryKey, req.Query)
 
 	if isSubscription(r, req.Query) {
 		return m.serveSSE(w, schema, req, ctx)

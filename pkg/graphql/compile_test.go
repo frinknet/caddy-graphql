@@ -237,3 +237,67 @@ func TestCompileSelectDistinctOnUnknownColumn(t *testing.T) {
 		t.Fatal("expected an error for an unknown distinct_on column")
 	}
 }
+
+// TestCompileBindMatchesCompileSelect asserts that CompileBind reproduces the
+// exact bind args CompileSelect would produce, so a cached statement can be
+// re-bound per request instead of recompiled.
+func TestCompileBindMatchesCompileSelect(t *testing.T) {
+	tables := compileTables()
+	sel := &SelectionSet{
+		Fields: []SelectedField{{Alias: "id", Name: "id"}, {Alias: "body", Name: "body"}},
+		Args: map[string]any{
+			"where": map[string]any{"id": map[string]any{"_eq": 7}},
+			"limit": 3,
+		},
+	}
+
+	var compileArgs []any
+	_, err := CompileSelect(sel, CompileOptions{Table: tables["app.notes"], Args: &compileArgs}, tables)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+
+	bind := CompileBind(sel, CompileOptions{Table: tables["app.notes"]}, tables)
+	var bindArgs []any
+	bind(nil, &bindArgs)
+
+	if len(bindArgs) != len(compileArgs) {
+		t.Fatalf("bind args = %v, want %v", bindArgs, compileArgs)
+	}
+	for i := range bindArgs {
+		if bindArgs[i] != compileArgs[i] {
+			t.Errorf("bind arg[%d] = %v, want %v", i, bindArgs[i], compileArgs[i])
+		}
+	}
+}
+
+// TestCompileBindNestedMatchesCompileSelect asserts bind args match for a
+// nested relation, which binds args during columns() before the top-level
+// where/limit.
+func TestCompileBindNestedMatchesCompileSelect(t *testing.T) {
+	tables := compileTables()
+	sel := &SelectionSet{Fields: []SelectedField{
+		{Alias: "id", Name: "id"},
+		{Alias: "author", Name: "author", Select: &SelectionSet{
+			Fields: []SelectedField{{Alias: "name", Name: "name"}},
+			Args:   map[string]any{"where": map[string]any{"name": map[string]any{"_eq": "ann"}}},
+		}},
+	}}
+	var compileArgs []any
+	if _, err := CompileSelect(sel, CompileOptions{Table: tables["app.notes"], Args: &compileArgs}, tables); err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+
+	bind := CompileBind(sel, CompileOptions{Table: tables["app.notes"]}, tables)
+	var bindArgs []any
+	bind(nil, &bindArgs)
+
+	if len(bindArgs) != len(compileArgs) {
+		t.Fatalf("bind args = %v, want %v", bindArgs, compileArgs)
+	}
+	for i := range bindArgs {
+		if bindArgs[i] != compileArgs[i] {
+			t.Errorf("bind arg[%d] = %v, want %v", i, bindArgs[i], compileArgs[i])
+		}
+	}
+}
