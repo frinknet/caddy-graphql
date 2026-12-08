@@ -1,6 +1,7 @@
 package graphql
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -31,15 +32,22 @@ func (o CompileOptions) dialect() Dialect {
 // the whole nested result as one JSON value. There is no per-row query: every
 // relationship becomes a correlated subquery in the same statement.
 type Compiler struct {
-	tables      map[string]*Table
-	dialect     Dialect
-	alias       int
-	depth       int
+	tables        map[string]*Table
+	dialect       Dialect
+	alias         int
+	depth         int
 	compiledCache sync.Map // cache: key="table:selection_hash" -> string (compiled SQL)
-	bindCache   sync.Map // cache: key="table:bind_hash" -> func(map[string]any, *[]any)
+	bindCache     sync.Map // cache: key="table:bind_hash" -> func(map[string]any, *[]any)
 }
 
 const maxDepth = 8
+
+// selectionKey returns a deterministic cache key for the selection set's args.
+// Using json.Marshal ensures deterministic output regardless of Go map iteration order.
+func selectionKey(args map[string]any) string {
+	b, _ := json.Marshal(args)
+	return string(b)
+}
 
 // SelectionSet is one parsed selection: the fields asked for, with aliases.
 type SelectionSet struct {
@@ -106,7 +114,7 @@ func CompileBind(sel *SelectionSet, opts CompileOptions, tables map[string]*Tabl
 	c := &Compiler{tables: tables, dialect: d}
 
 	// check cache first
-	bindKey := opts.Table.Qualified() + ":" + fmt.Sprintf("%v", sel.Args)
+	bindKey := opts.Table.Qualified() + ":" + selectionKey(sel.Args)
 	if cached, ok := c.bindCache.Load(bindKey); ok {
 		return cached.(func(map[string]any, *[]any))
 	}
@@ -151,7 +159,7 @@ func CompileBind(sel *SelectionSet, opts CompileOptions, tables map[string]*Tabl
 // rows, not the array. changed reports whether anything was added.
 func (c *Compiler) innerSelect(t *Table, sel *SelectionSet, opts CompileOptions) (string, bool, error) {
 	// check cache first
-	cacheKey := t.Qualified() + ":" + fmt.Sprintf("%v", sel.Args)
+	cacheKey := t.Qualified() + ":" + selectionKey(sel.Args)
 	if cached, ok := c.compiledCache.Load(cacheKey); ok {
 		// return cached SQL; args accumulation continues as normal below
 		return cached.(string), true, nil
@@ -216,7 +224,7 @@ func (c *Compiler) innerSelect(t *Table, sel *SelectionSet, opts CompileOptions)
 // PostgreSQL, MySQL 8+). changed reports whether the argument was present.
 func (c *Compiler) distinctSelect(t *Table, sel *SelectionSet, opts CompileOptions) (string, bool, error) {
 	// check cache first
-	cacheKey := t.Qualified() + ":" + fmt.Sprintf("%v", sel.Args)
+	cacheKey := t.Qualified() + ":" + selectionKey(sel.Args)
 	if cached, ok := c.compiledCache.Load(cacheKey); ok {
 		return cached.(string), true, nil
 	}
