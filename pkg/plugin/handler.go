@@ -352,7 +352,11 @@ func (m *GraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		Variables     map[string]any `json:"variables"`
 		OperationName string         `json:"operationName"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return caddyhttp.Error(http.StatusBadRequest, err)
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
 		return caddyhttp.Error(http.StatusBadRequest, err)
 	}
 	ctx := graphql.WithClaims(r.Context(), hasuraClaims(r))
@@ -368,7 +372,12 @@ func (m *GraphQL) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		Context:        ctx,
 	})
 	w.Header().Set("Content-Type", "application/json")
-	return json.NewEncoder(w).Encode(res)
+	data, err := json.Marshal(res)
+	if err != nil {
+		return caddyhttp.Error(http.StatusInternalServerError, err)
+	}
+	_, err = w.Write(data)
+	return err
 }
 
 type graphQLRequest struct {
