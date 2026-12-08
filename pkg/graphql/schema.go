@@ -1852,25 +1852,25 @@ func (e *Engine) insertManyResolver(t *Table, rp *Role) graphql.FieldResolveFn {
 			// Build column list and args only for columns that have non-nil values
 			// in the GraphQL input. Columns without values (or with nil values) are
 			// omitted; the database will apply DEFAULT values automatically.
-			var filteredCols []string
-			filteredArgs := make([]any, 0, len(origCols))
+			var cols []string
+			args := make([]any, 0, len(cols))
 			for _, c := range origCols {
 				if v, ok := vals[c]; ok && v != nil {
-					filteredCols = append(filteredCols, c)
-					filteredArgs = append(filteredArgs, v)
+					cols = append(cols, c)
+					args = append(args, v)
 				}
 			}
-			if len(filteredCols) == 0 {
+			if len(cols) == 0 {
 				affected++
 				continue
 			}
-			placeholders := make([]string, len(filteredCols))
+			placeholders := make([]string, len(cols))
 			for i := range placeholders {
 				placeholders[i] = d.Placeholder(i + 1)
 			}
 			sql := "INSERT INTO " + qi(t.Schema) + "." + qi(t.Name) +
-				" (" + quoteList(d, filteredCols) + ") VALUES (" + strings.Join(placeholders, ", ") + ")"
-			res, err := b.Runtime().Write(p.Context, t.Schema, sql, filteredArgs, false)
+						" (" + quoteList(d, cols) + ") VALUES (" + strings.Join(placeholders, ", ") + ")"
+			res, err := b.Runtime().Write(p.Context, t.Schema, sql, args, false)
 			if err != nil {
 				return nil, err
 			}
