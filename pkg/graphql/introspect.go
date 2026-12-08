@@ -29,6 +29,7 @@ type Table struct {
 	Name        string
 	View        bool
 	Columns     []Column
+	columnMap   map[string]Column
 	ForeignKeys []ForeignKey
 
 	// Backend is the database this table was introspected from. The engine
@@ -44,12 +45,14 @@ func (t *Table) Qualified() string { return t.Schema + "." + t.Name }
 
 // Column looks up a column by name, case-insensitively, the way SQLite does.
 func (t *Table) Column(name string) (Column, bool) {
-	for _, c := range t.Columns {
-		if strings.EqualFold(c.Name, name) {
-			return c, true
+	if t.columnMap == nil {
+		t.columnMap = make(map[string]Column, len(t.Columns))
+		for _, c := range t.Columns {
+			t.columnMap[strings.ToLower(c.Name)] = c
 		}
 	}
-	return Column{}, false
+	c, ok := t.columnMap[strings.ToLower(name)]
+	return c, ok
 }
 
 // PrimaryKey names the single-column primary key, if the table has one.
@@ -105,6 +108,10 @@ func introspectSQLite(ctx context.Context, db *sql.DB, schemas []string) (map[st
 				return nil, err
 			}
 			out[strings.ToLower(t.Qualified())] = t
+			t.columnMap = make(map[string]Column, len(t.Columns))
+			for _, c := range t.Columns {
+				t.columnMap[strings.ToLower(c.Name)] = c
+			}
 		}
 	}
 	return out, nil
@@ -199,92 +206,16 @@ func introspectInformationSchema(ctx context.Context, db *sql.DB, schemas []stri
 			return nil, fmt.Errorf("graphql: introspect %s: %w", schema, err)
 		}
 		for i, name := range names {
-			t := &Table{Schema: schema, Name: name, View: strings.EqualFold(kinds[i], "VIEW")}
-			if err := t.loadInformationSchema(ctx, db, schemaCol, p); err != nil {
+			t := &Table{Schema: schema, Name: name, View: kinds[i] == "view"}
+			if err := t.load(ctx, db); err != nil {
 				return nil, err
 			}
 			out[strings.ToLower(t.Qualified())] = t
-		}
-	}
-	return out, nil
-}
-
-func (t *Table) loadInformationSchema(ctx context.Context, db *sql.DB, schemaCol string, p func(int) string) error {
-	colSQL := "SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE " +
-		schemaCol + " = " + p(1) + " AND table_name = " + p(2) + " ORDER BY ordinal_position"
-	colRows, err := db.QueryContext(ctx, colSQL, t.Schema, t.Name)
-	if err != nil {
-		return fmt.Errorf("graphql: introspect %s: %w", t.Qualified(), err)
-	}
-	for colRows.Next() {
-		var c Column
-		var nullable sql.NullString
-		if err := colRows.Scan(&c.Name, &c.Type, &nullable); err != nil {
-			colRows.Close()
-			return fmt.Errorf("graphql: introspect %s: %w", t.Qualified(), err)
-		}
-		c.NotNull = strings.EqualFold(nullable.String, "NO")
-		t.Columns = append(t.Columns, c)
-	}
-	err = colRows.Err()
-	colRows.Close()
-	if err != nil {
-		return fmt.Errorf("graphql: introspect %s: %w", t.Qualified(), err)
-	}
-
-	pkSQL := "SELECT kcu.column_name FROM information_schema.table_constraints tc " +
-		"JOIN information_schema.key_column_usage kcu " +
-		"ON kcu.constraint_name = tc.constraint_name AND kcu." + schemaCol + " = tc." + schemaCol + " " +
-		"WHERE tc.constraint_type = 'PRIMARY KEY' AND tc." + schemaCol + " = " + p(1) +
-		" AND tc.table_name = " + p(2)
-	pkRows, err := db.QueryContext(ctx, pkSQL, t.Schema, t.Name)
-	if err != nil {
-		return fmt.Errorf("graphql: introspect %s: %w", t.Qualified(), err)
-	}
-	pkIndex := 0
-	for pkRows.Next() {
-		var name string
-		if err := pkRows.Scan(&name); err != nil {
-			pkRows.Close()
-			return fmt.Errorf("graphql: introspect %s: %w", t.Qualified(), err)
-		}
-		pkIndex++
-		for i := range t.Columns {
-			if strings.EqualFold(t.Columns[i].Name, name) {
-				t.Columns[i].PK = pkIndex
+			t.columnMap = make(map[string]Column, len(t.Columns))
+			for _, c := range t.Columns {
+				t.columnMap[strings.ToLower(c.Name)] = c
 			}
 		}
 	}
-	err = pkRows.Err()
-	pkRows.Close()
-	if err != nil {
-		return fmt.Errorf("graphql: introspect %s: %w", t.Qualified(), err)
-	}
-
-	fkSQL := "SELECT kcu.column_name, ccu.table_name, ccu.column_name " +
-		"FROM information_schema.table_constraints tc " +
-		"JOIN information_schema.key_column_usage kcu " +
-		"ON kcu.constraint_name = tc.constraint_name AND kcu." + schemaCol + " = tc." + schemaCol + " " +
-		"JOIN information_schema.constraint_column_usage ccu " +
-		"ON ccu.constraint_name = tc.constraint_name AND ccu." + schemaCol + " = tc." + schemaCol + " " +
-		"WHERE tc.constraint_type = 'FOREIGN KEY' AND tc." + schemaCol + " = " + p(1) +
-		" AND tc.table_name = " + p(2)
-	fkRows, err := db.QueryContext(ctx, fkSQL, t.Schema, t.Name)
-	if err != nil {
-		return fmt.Errorf("graphql: introspect %s: %w", t.Qualified(), err)
-	}
-	for fkRows.Next() {
-		var fk ForeignKey
-		if err := fkRows.Scan(&fk.Column, &fk.RefTable, &fk.RefColumn); err != nil {
-			fkRows.Close()
-			return fmt.Errorf("graphql: introspect %s: %w", t.Qualified(), err)
-		}
-		t.ForeignKeys = append(t.ForeignKeys, fk)
-	}
-	err = fkRows.Err()
-	fkRows.Close()
-	if err != nil {
-		return fmt.Errorf("graphql: introspect %s: %w", t.Qualified(), err)
-	}
-	return nil
+	return out, nil
 }
