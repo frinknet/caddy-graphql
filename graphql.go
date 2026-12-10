@@ -1,7 +1,7 @@
-// Package caddygraphqlsqlite registers the graphql handler, which serves a
+// Package caddygraphql registers the graphql handler, which serves a
 // GraphQL endpoint over databases declared by a database plugin (caddy-sqlite,
 // caddy-pgsql or caddy-mysql).
-package caddygraphqlsqlite
+package caddygraphql
 
 import (
 	"github.com/caddyserver/caddy/v2"
