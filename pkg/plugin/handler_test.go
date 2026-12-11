@@ -156,40 +156,32 @@ func TestParseDatabasesMergesSources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if len(m.Sources) != 2 {
-		t.Fatalf("sources = %+v", m.Sources)
+	if len(m.Backends) != 1 {
+		t.Fatalf("backends = %+v", m.Backends)
 	}
-	if m.Sources[0].Backend != "sqlite" || m.Sources[0].Database != "main" {
-		t.Fatalf("source 0 = %+v", m.Sources[0])
-	}
-	if m.Sources[1].Backend != "sqlite" || m.Sources[1].Database != "other" {
-		t.Fatalf("source 1 = %+v", m.Sources[1])
+	if _, ok := m.Backends["sqlite"]; !ok {
+		t.Fatalf("sqlite backend not loaded: %+v", m.Backends)
 	}
 }
 
-func TestParseBackendBlockMergesSources(t *testing.T) {
+func TestParseBackendSetsDefault(t *testing.T) {
 	m, err := parse(t, `graphql {
-		backend sqlite { database main }
-		backend pgsql  { database analytics }
+		backend pgsql analytics
 		expose app.notes
 	}`)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if len(m.Sources) != 2 {
-		t.Fatalf("sources = %+v", m.Sources)
-	}
-	if m.Sources[1].Backend != "pgsql" || m.Sources[1].Database != "analytics" {
-		t.Fatalf("source 1 = %+v", m.Sources[1])
+	if m.Backend != "pgsql" || m.Database != "analytics" {
+		t.Fatalf("config = %+v", m)
 	}
 }
 
 func TestParseRejectsBadDatabases(t *testing.T) {
 	cases := []struct{ name, body, want string }{
 		{"no args", "graphql {\n\t\tdatabases\n\t\texpose app.notes\n\t}", "argument"},
-		{"no colon", "graphql {\n\t\tdatabases sqlite\n\t\texpose app.notes\n\t}", "must be backend:database"},
-		{"empty database", "graphql {\n\t\tdatabases sqlite:\n\t\texpose app.notes\n\t}", "must be backend:database"},
-		{"unknown backend option", "graphql {\n\t\tbackend sqlite { nope x }\n\t\texpose app.notes\n\t}", "unknown backend option"},
+		{"no colon", "graphql {\n\t\tdatabases sqlite\n\t\texpose app.notes\n\t}", "must be driver:database"},
+		{"empty database", "graphql {\n\t\tdatabases sqlite:\n\t\texpose app.notes\n\t}", "must be driver:database"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

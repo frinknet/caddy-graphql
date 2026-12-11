@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,23 +24,27 @@ import (
 	"github.com/frinknet/caddy-graphql/pkg/graphql"
 )
 
-// Source is one backend/database pair the endpoint borrows. A graphql block may
-// name several, and their tables merge into one schema.
-type Source struct {
-	Backend  string `json:"backend,omitempty"`
-	Database string `json:"database,omitempty"`
-}
-
-// GraphQL serves one GraphQL endpoint over databases this process already
-// declares with database plugins (caddy-sqlite, caddy-pgsql, caddy-mysql). It
-// opens no connection: reads, writes and subscriptions run through the borrowed
+// GraphQL serves one GraphQL endpoint over databases declared by database
+// plugins (caddy-sqlite, caddy-pgsql, caddy-mysql, caddy-mssql). It opens no
+// connection: reads, writes and subscriptions run through the borrowed
 // clusters, so batching, the cache, migrations and readonly stay the backend
-// plugins'. Several backends can be merged into one endpoint; the SQL dialect is
-// chosen per backend, so one handler serves all three engines unchanged.
+// plugins'. Several backends can be merged into one endpoint; the SQL dialect
+// is chosen per backend, so one handler serves all engines unchanged.
+//
+// Backends are configured through Caddy's module namespace
+// `graphql.backends.<driver>`. Each DB plugin registers a module in that
+// namespace implementing the Backend interface. caddy-graphql imports nothing
+// from any DB plugin — the dependency flows DB plugin → caddy-graphql only.
 type GraphQL struct {
-	Sources  []Source         `json:"sources,omitempty"`
-	Backend  string           `json:"backend,omitempty"`
-	Database string           `json:"database,omitempty"`
+	// Backends maps a backend driver (e.g. "sqlite", "pgsql") to its module
+	// configuration. Loaded through Caddy's graphql.backends namespace.
+	Backends caddy.ModuleMap `json:"backends,omitempty" caddy:"namespace=graphql.backends"`
+
+	// Backend is the legacy default backend driver (sqlite if unset).
+	Backend string `json:"backend,omitempty"`
+	// Database is the legacy default database name.
+	Database string `json:"database,omitempty"`
+
 	Role     string           `json:"role,omitempty"`
 	Policy   string           `json:"policy,omitempty"`
 	Remote   string           `json:"remote,omitempty"`
@@ -47,9 +52,10 @@ type GraphQL struct {
 	Exposes  []graphql.Expose `json:"exposes,omitempty"`
 	Actions  []graphql.Action `json:"actions,omitempty"`
 
-	engine *graphql.Engine
-	client *http.Client
-	log    *zap.Logger
+	backends []Backend         // populated in Provision
+	engine   *graphql.Engine
+	client   *http.Client
+	log      *zap.Logger
 
 	// docCache holds parsed and validated GraphQL documents keyed by
 	// "query\x00role", so repeated queries skip both the parse and validate
@@ -71,22 +77,6 @@ type Remote struct {
 	URL  string `json:"url,omitempty"`
 }
 
-// backend returns the single-backend default, sqlite.
-func (m *GraphQL) backend() string {
-	if m.Backend == "" {
-		return "sqlite"
-	}
-	return m.Backend
-}
-
-// sources is the effective list of backends to borrow: the explicit Sources, or
-// the single legacy backend/database pair.
-func (m *GraphQL) sources() []Source {
-	if len(m.Sources) > 0 {
-		return m.Sources
-	}
-	return []Source{{Backend: m.backend(), Database: m.Database}}
-}
 
 func (*GraphQL) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
@@ -109,50 +99,39 @@ func (m *GraphQL) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	for n := d.Nesting(); d.NextBlock(n); {
 		switch d.Val() {
 		case "backend":
+			// Legacy shorthand: backend <driver> [<database>]
 			if !d.NextArg() {
 				return d.ArgErr()
 			}
-			name := d.Val()
-			if d.NextBlock(n + 1) {
-				// Block form: backend <name> { database <db> } — repeatable,
-				// so several backends merge into one endpoint.
-				src := Source{Backend: name}
-				for {
-					switch d.Val() {
-					case "database":
-						if !d.NextArg() {
-							return d.ArgErr()
-						}
-						src.Database = d.Val()
-					default:
-						return d.Errf("graphql: unknown backend option %q", d.Val())
-					}
-					if !d.NextBlock(n + 1) {
-						break
-					}
-				}
-				m.Sources = append(m.Sources, src)
-			} else {
-				m.Backend = name
+			m.Backend = d.Val()
+			if d.NextArg() {
+				m.Database = d.Val()
 			}
 		case "databases":
-			// One line, many backends: databases sqlite:main pgsql:main mysql:main
+			// Legacy shorthand: databases <driver:database> ...
 			args := d.RemainingArgs()
 			if len(args) == 0 {
 				return d.ArgErr()
 			}
 			for _, tok := range args {
-				backend, database, ok := strings.Cut(tok, ":")
-				if !ok || backend == "" || database == "" {
-					return d.Errf("graphql: database %q must be backend:database", tok)
+				driver, database, ok := strings.Cut(tok, ":")
+				if !ok || driver == "" || database == "" {
+					return d.Errf("graphql: database %q must be driver:database", tok)
 				}
-				m.Sources = append(m.Sources, Source{Backend: backend, Database: database})
+				if m.Backends == nil {
+					m.Backends = make(caddy.ModuleMap)
+				}
+				m.Backends[driver] = json.RawMessage(`{"database":"` + database + `"}`)
 			}
 		case "database":
+			// Legacy shorthand: database <name> (defaults to sqlite driver)
 			if !d.NextArg() {
 				return d.ArgErr()
 			}
 			m.Database = d.Val()
+			if m.Backend == "" {
+				m.Backend = "sqlite"
+			}
 		case "remote":
 			if !d.NextArg() {
 				return d.ArgErr()
@@ -245,13 +224,55 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 		// Remote passthrough: no local engine, the handler proxies upstream.
 		return nil
 	}
-	merged := map[string]*graphql.Table{}
-	for i, src := range m.sources() {
-		site, err := borrow(ctx, src.Backend, src.Database)
+	// Load backends through Caddy's graphql.backends namespace.
+	if len(m.Backends) > 0 {
+		mods, err := ctx.LoadModule(m, "Backends")
+		if err != nil {
+			return fmt.Errorf("graphql: loading backends: %w", err)
+		}
+		modMap, ok := mods.(map[string]any)
+		if !ok {
+			return fmt.Errorf("graphql: unexpected backend module type %T", mods)
+		}
+		for _, mod := range modMap {
+			b, ok := mod.(Backend)
+			if !ok {
+				return fmt.Errorf("graphql: backend module %T does not implement Backend", mod)
+			}
+			m.backends = append(m.backends, b)
+		}
+	} else if m.Backend != "" || m.Database != "" {
+		// Legacy single backend: synthesize a module config and load it.
+		driver := m.Backend
+		if driver == "" {
+			driver = "sqlite"
+		}
+		cfg := map[string]any{}
+		if m.Database != "" {
+			cfg["database"] = m.Database
+		}
+		raw, err := json.Marshal(cfg)
 		if err != nil {
 			return err
 		}
-		d := site.Dialect()
+		mod, err := ctx.LoadModuleByID("graphql.backends."+driver, raw)
+		if err != nil {
+			return fmt.Errorf("graphql: loading legacy backend %q: %w", driver, err)
+		}
+		b, ok := mod.(Backend)
+		if !ok {
+			return fmt.Errorf("graphql: backend module %T does not implement Backend", mod)
+		}
+		m.backends = append(m.backends, b)
+	}
+
+	if len(m.backends) == 0 {
+		return fmt.Errorf("graphql: no backends configured; declare at least one in the graphql.backends namespace")
+	}
+
+	merged := map[string]*graphql.Table{}
+	for i, b := range m.backends {
+		d := b.Dialect()
 
 		// Collect the distinct schemas to introspect from the exposed tables
 		// this backend declares. An expose naming a schema the backend does not
@@ -259,7 +280,7 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 		seen := map[string]bool{}
 		var schemas []string
 		for _, ex := range m.Exposes {
-			canonical, ok := site.CanonicalSchema(schemaOf(ex.Table))
+			canonical, ok := b.CanonicalSchema(schemaOf(ex.Table))
 			if !ok {
 				continue
 			}
@@ -271,11 +292,11 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 		if len(schemas) == 0 {
 			continue
 		}
-		tables, err := d.Introspect(ctx, site.Anchor(), schemas)
+		tables, err := d.Introspect(ctx, b.Anchor(), schemas)
 		if err != nil {
 			return err
 		}
-		key := fmt.Sprintf("%s/%s#%d", src.Backend, src.Database, i)
+		key := fmt.Sprintf("%s/%d", d.Name(), i)
 		for k, tb := range tables {
 			// First backend in the list wins: an expose resolves against each
 			// configured database in order, and the first that actually has the
@@ -283,7 +304,7 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 			if _, exists := merged[k]; exists {
 				continue
 			}
-			tb.Backend = site
+			tb.Backend = b
 			tb.BackendKey = key
 			merged[k] = tb
 		}
@@ -333,7 +354,7 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 		return err
 	}
 	// Publish the engine so the `graphql` template function can reach it.
-	registerEndpoint(endpointKey(m.backend(), m.Database), &endpoint{engine: m.engine, role: m.Role})
+	registerEndpoint(backendsKey(m.backends), &endpoint{engine: m.engine, role: m.Role})
 	return nil
 }
 
@@ -645,6 +666,18 @@ func schemaOf(table string) string {
 		return table[:i]
 	}
 	return table
+}
+
+// backendsKey returns a stable registry key for the merged engine, derived
+// from the loaded backends' dialect names so the template function can look
+// it up.
+func backendsKey(backends []Backend) string {
+	keys := make([]string, 0, len(backends))
+	for _, b := range backends {
+		keys = append(keys, b.Dialect().Name())
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ",")
 }
 
 var (

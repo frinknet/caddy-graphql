@@ -1,32 +1,60 @@
-# **GraphQL over a caddy-sqlite database**
-
-[![ci](https://github.com/frinknet/caddy-sqlite/actions/workflows/ci.yml/badge.svg)](https://github.com/frinknet/caddy-sqlite/actions/workflows/ci.yml)
+# **GraphQL over a database**
 
 A Caddy v2 plugin that serves a GraphQL endpoint over a database this process
-already declares with [`caddy-sqlite`](..). It opens no file of its own: reads,
-writes and subscriptions run through the sqlite plugin's cluster, so batching,
-the query cache, migrations, `readonly` and the in-memory scratch are the ones
+already declares with a database plugin ([`caddy-sqlite`](..), [`caddy-pgsql`],
+[`caddy-mysql`], [`caddy-mssql`]). It opens no connection of its own: reads,
+writes and subscriptions run through the database plugin's cluster, so batching,
+the query cache, migrations, `readonly` and any in-memory scratch are the ones
 you already configured.
+
+## Backends
+
+Each database plugin registers a Caddy module in the `graphql.backends`
+namespace (module ID `graphql.backends.<driver>`). caddy-graphql imports
+nothing from any database plugin — the dependency flows DB plugin → caddy-graphql
+only. Build Caddy with the plugins you want:
+
+```sh
+xcaddy build --with github.com/frinknet/caddy-graphql --with github.com/frinknet/caddy-sqlite -tags caddygraphql
+```
+
+The adapter file in each DB plugin is gated behind `//go:build caddygraphql`,
+so a DB plugin builds and runs standalone without caddy-graphql.
 
 ## Cross-database
 
-The same handler serves **SQLite, PostgreSQL and MySQL** unchanged. A `backend`
-directive picks the engine; the SQL dialect (placeholders, identifier quoting,
-JSON aggregation, introspection) is the only thing that differs, and it is
-selected for you. A backend plugin registers itself with `RegisterBackend`, so
-`caddy-pgsql` and `caddy-mysql` plug in without touching this code.
+The same handler serves **SQLite, PostgreSQL, MySQL and MSSQL** unchanged. A
+`backends` block names one or more database drivers; the SQL dialect
+(placeholders, identifier quoting, JSON aggregation, introspection) is selected
+per backend automatically.
 
 ```caddyfile
 {
     pgsql {
         dsn postgres://user:pass@host:5432/db
-        database main { schema app }
     }
 }
 example.com {
     handle /graphql {
         graphql {
-            backend  pgsql        # sqlite (default) | pgsql | mysql
+            backends {
+                pgsql {
+                    database main
+                }
+            }
+            expose   app.notes { reads anonymous user }
+        }
+    }
+}
+```
+
+Or the legacy shorthand for a single backend:
+
+```caddyfile
+example.com {
+    handle /graphql {
+        graphql {
+            backend  pgsql        # sqlite (default) | pgsql | mysql | mssql
             database main
             expose   app.notes { reads anonymous user }
         }
@@ -34,21 +62,24 @@ example.com {
 }
 ```
 
-See `SPEC-cross-db.md`, `SPEC-caddy-pgsql.md` and `SPEC-caddy-mysql.md` for the
-shared contract and the per-engine deltas.
-
 ### Merging several backends
 
-One endpoint can span engines: repeat a `backend <name> { database <db> }` block
-and the tables merge into a single schema. Each root field is routed to the
-backend it came from, with that backend's dialect.
+One endpoint can span engines: repeat entries in the `backends` block and the
+tables merge into a single schema. Each root field is routed to the backend it
+came from, with that backend's dialect.
 
 ```caddyfile
 example.com {
 	handle /graphql {
 		graphql {
-			backend sqlite { database main }
-			backend pgsql  { database analytics }
+			backends {
+				sqlite {
+					database main
+				}
+				pgsql {
+					database analytics
+				}
+			}
 			role   {http.request.header.X-Hasura-Role}
 			expose main.notes      { reads anonymous user }
 			expose analytics.events { reads user }
@@ -93,11 +124,11 @@ example.com {
   write is batched with every other write to that schema.
 - **Exposed tables are the whole policy.** A table you do not `expose` is
   invisible, in introspection and at runtime.
-- **Types come from the database.** Columns and types come from
-  `PRAGMA table_info`; relationships come from `PRAGMA foreign_key_list`, both
+- **Types come from the database.** Columns and types come from each engine's
+  introspection queries; relationships come from foreign key metadata, both
   directions, plus whatever the policy declares.
 - **One statement per query.** A nested selection compiles to a single
-  `json_group_array(json_object(...))` with correlated subqueries. No N+1.
+  JSON aggregation with correlated subqueries. No N+1.
 - **Subscriptions are SSE.** A subscription re-runs when the cluster's
   generation for that schema moves, and streams each result as
   `text/event-stream`.
@@ -109,7 +140,8 @@ example.com {
 
 ## Naming
 
-`graphql` is the handler directive. `database` is the caddy-sqlite database it
+`graphql` is the handler directive. `backend` is the database driver
+(`sqlite`, `pgsql`, `mysql`, `mssql`). `database` is the database name it
 serves, `expose` is a table, and `role` is the placeholder that names the
 caller.
 
@@ -148,8 +180,8 @@ example.com {
 
 | Key | Meaning |
 |---|---|
-| `backend <name>` | the database engine: `sqlite` (default), `pgsql` or `mysql`. |
-| `database <name>` | the caddy-sqlite database to serve. Required. |
+| `backend <driver> [<database>]` | the database engine: `sqlite` (default), `pgsql`, `mysql` or `mssql`. Optional database name. |
+| `database <name>` | the database to serve (used with `backend`). Required when using legacy shorthand. |
 | `role <placeholder>` | resolves to the caller's role. Defaults to `anonymous`. |
 | `policy <dir>` | directory of per-table policy files. Optional. |
 | `expose <schema.table>` | a table to expose. Repeatable. |
