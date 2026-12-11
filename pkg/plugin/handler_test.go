@@ -271,8 +271,6 @@ func (r *tplRuntime) Write(ctx context.Context, schema, q string, args []any, re
 	return &graphql.BatchResult{Affected: n}, nil
 }
 
-func (r *tplRuntime) GenFor(schema string) uint64 { return 0 }
-
 func (r *tplRuntime) Watch(schema string) <-chan struct{} {
 	ch := make(chan struct{}, 1)
 	close(ch)

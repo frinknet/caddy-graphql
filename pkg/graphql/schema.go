@@ -32,12 +32,11 @@ type BatchResult struct {
 type Runtime interface {
 	Query(ctx context.Context, sqlText string, args []any) ([]map[string]any, error)
 	Write(ctx context.Context, schema, sqlText string, args []any, returnsRows bool) (*BatchResult, error)
-	GenFor(schema string) uint64
-	// Watch returns a channel that is signaled whenever GenFor(schema) changes,
+	// Watch returns a channel signaled whenever data in schema changes,
 	// regardless of write source. caddy-graphql uses it to wake subscription
 	// loops instead of polling. The backend must signal on every invalidation,
 	// including writes from direct SQL, bulk imports, cron jobs, and other
-	// clients. Signals may be coalesced; GenFor is the source of truth.
+	// clients. Signals may be coalesced; the channel is the source of truth.
 	Watch(schema string) <-chan struct{}
 }
 
@@ -97,11 +96,6 @@ type backend struct {
 func (b backend) Dialect() Dialect { return b.d }
 func (b backend) Runtime() Runtime { return b.r }
 
-// pollInterval is how often a subscription looks for a new generation. The
-// cluster bumps a counter on every commit, so this is a cheap read of an
-// atomic, not a query.
-const pollInterval = 200 * time.Millisecond
-
 // claimsKey carries the request's claims through the context.
 type claimsKeyType struct{}
 
@@ -115,8 +109,6 @@ type queryKeyType struct{}
 // QueryKey is exported so the handler can stash the request's query in the
 // context before execution.
 var QueryKey = queryKeyType{}
-
-func timeAfter(d time.Duration) <-chan time.Time { return time.After(d) }
 
 // Expose is one `expose` block: the table and the roles that may read and
 // write it. A role in neither list sees nothing.
@@ -464,7 +456,7 @@ func (e *Engine) actionResolver(a Action, doc *actionDoc) graphql.FieldResolveFn
 }
 
 // actionSubscribe serves an action as a subscription when its operation is a
-// query: the stored body is re-run whenever the generation moves.
+// query: the stored body is re-run whenever the schema changes.
 func (e *Engine) actionSubscribe(a Action, doc *actionDoc) graphql.FieldResolveFn {
 	return func(p graphql.ResolveParams) (any, error) {
 		if p.Context == nil {
@@ -473,33 +465,28 @@ func (e *Engine) actionSubscribe(a Action, doc *actionDoc) graphql.FieldResolveF
 		out := make(chan any, 1)
 		run := e.actionResolver(a, doc)
 		rt := e.Runtime
-		var gen func(string) uint64
+		var watch func(string) <-chan struct{}
 		if rt != nil {
-			gen = rt.GenFor
+			watch = rt.Watch
 		}
 		go func() {
 			defer close(out)
 			if v, err := run(p); err == nil {
 				out <- v
 			}
-			var last uint64
-			if gen != nil {
-				last = gen("")
+			var w <-chan struct{}
+			if watch != nil {
+				w = watch("")
 			}
 			for {
 				select {
 				case <-p.Context.Done():
 					return
-				case <-timeAfter(pollInterval):
+				case <-w:
 				}
-				if gen == nil {
+				if watch == nil {
 					return
 				}
-				next := gen("")
-				if next == last {
-					continue
-				}
-				last = next
 				if v, err := run(p); err == nil {
 					out <- v
 				}
@@ -1670,7 +1657,6 @@ func (e *Engine) subscribeResolver(t *Table, pol *TablePolicy, role string) grap
 			if v, err := e.selectResolver(t, pol, role)(p); err == nil {
 				out <- v
 			}
-			last := rt.GenFor(t.Schema)
 			watch := rt.Watch(t.Schema)
 			for {
 				select {
@@ -1678,11 +1664,6 @@ func (e *Engine) subscribeResolver(t *Table, pol *TablePolicy, role string) grap
 					return
 				case <-watch:
 				}
-				gen := rt.GenFor(t.Schema)
-				if gen == last {
-					continue
-				}
-				last = gen
 				if v, err := e.selectResolver(t, pol, role)(p); err == nil {
 					out <- v
 				}
@@ -1716,7 +1697,7 @@ func (e *Engine) streamResolver(t *Table, pol *TablePolicy, role string) graphql
 		rt := e.backendFor(t).Runtime()
 		go func() {
 			defer close(out)
-			last := rt.GenFor(t.Schema)
+			watch := rt.Watch(t.Schema)
 			for {
 				rows, err := e.streamBatch(p.Context, t, pol, role, pk, cursor, batch, p.Args["where"])
 				if err != nil {
@@ -1732,10 +1713,7 @@ func (e *Engine) streamResolver(t *Table, pol *TablePolicy, role string) graphql
 				select {
 				case <-p.Context.Done():
 					return
-				case <-timeAfter(pollInterval):
-				}
-				if gen := rt.GenFor(t.Schema); gen != last {
-					last = gen
+				case <-watch:
 				}
 			}
 		}()
