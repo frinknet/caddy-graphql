@@ -1869,7 +1869,7 @@ func (e *Engine) insertManyResolver(t *Table, rp *Role) graphql.FieldResolveFn {
 				placeholders[i] = d.Placeholder(i + 1)
 			}
 			sql := "INSERT INTO " + qi(t.Schema) + "." + qi(t.Name) +
-						" (" + quoteList(d, cols) + ") VALUES (" + strings.Join(placeholders, ", ") + ")"
+				" (" + quoteList(d, cols) + ") VALUES (" + strings.Join(placeholders, ", ") + ")"
 			res, err := b.Runtime().Write(p.Context, t.Schema, sql, args, false)
 			if err != nil {
 				return nil, err

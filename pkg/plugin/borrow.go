@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"database/sql"
 
 	"github.com/caddyserver/caddy/v2"
@@ -21,6 +22,11 @@ type Backend interface {
 	CanonicalSchema(name string) (string, bool)
 	// Anchor is the borrowed pool, for introspection.
 	Anchor() *sql.DB
+	// Introspect returns the tables, views, columns and foreign keys of the
+	// named schemas, keyed by lowercased "schema.table". Each DB plugin owns
+	// its own catalog SQL so caddy-graphql never changes when a new adapter
+	// is added.
+	Introspect(ctx context.Context, db *sql.DB, schemas []string) (map[string]*graphql.Table, error)
 	// Runtime is the read/write surface the engine runs statements through.
 	Runtime() graphql.Runtime
 }

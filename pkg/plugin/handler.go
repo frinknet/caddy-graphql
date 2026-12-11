@@ -45,14 +45,14 @@ type GraphQL struct {
 	// Database is the legacy default database name.
 	Database string `json:"database,omitempty"`
 
-	Role     string           `json:"role,omitempty"`
-	Policy   string           `json:"policy,omitempty"`
-	Remote   string           `json:"remote,omitempty"`
-	Remotes  []Remote         `json:"remotes,omitempty"`
-	Exposes  []graphql.Expose `json:"exposes,omitempty"`
-	Actions  []graphql.Action `json:"actions,omitempty"`
+	Role    string           `json:"role,omitempty"`
+	Policy  string           `json:"policy,omitempty"`
+	Remote  string           `json:"remote,omitempty"`
+	Remotes []Remote         `json:"remotes,omitempty"`
+	Exposes []graphql.Expose `json:"exposes,omitempty"`
+	Actions []graphql.Action `json:"actions,omitempty"`
 
-	backends []Backend         // populated in Provision
+	backends []Backend // populated in Provision
 	engine   *graphql.Engine
 	client   *http.Client
 	log      *zap.Logger
@@ -67,7 +67,7 @@ type GraphQL struct {
 
 // cachedDoc pairs a parsed document with its validation error (nil when valid).
 type cachedDoc struct {
-	doc  *ast.Document
+	doc    *ast.Document
 	valErr error
 }
 
@@ -76,7 +76,6 @@ type Remote struct {
 	Name string `json:"name,omitempty"`
 	URL  string `json:"url,omitempty"`
 }
-
 
 func (*GraphQL) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
@@ -224,25 +223,50 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 		// Remote passthrough: no local engine, the handler proxies upstream.
 		return nil
 	}
-	// Load backends through Caddy's graphql.backends namespace.
+	// Load backends through Caddy's graphql.backends namespace. When backends
+	// are declared explicitly in the Caddyfile (the `backends` block), each
+	// configured module is loaded with its config. Otherwise the legacy
+	// `backend <driver> [<database>]` shorthand synthesizes config for a
+	// single backend. Auto-discovery (caddy.GetModules) is only used for
+	// explicitly configured backends, since each backend needs a database
+	// name and cannot be provisioned with nil config.
 	if len(m.Backends) > 0 {
-		mods, err := ctx.LoadModule(m, "Backends")
-		if err != nil {
-			return fmt.Errorf("graphql: loading backends: %w", err)
+		compiled := caddy.GetModules("graphql.backends")
+		configured := make(map[string]json.RawMessage)
+		for name, raw := range m.Backends {
+			configured[name] = raw
 		}
-		modMap, ok := mods.(map[string]any)
-		if !ok {
-			return fmt.Errorf("graphql: unexpected backend module type %T", mods)
-		}
-		for _, mod := range modMap {
-			b, ok := mod.(Backend)
-			if !ok {
-				return fmt.Errorf("graphql: backend module %T does not implement Backend", mod)
+
+		for _, modInfo := range compiled {
+			name := strings.TrimPrefix(string(modInfo.ID), "graphql.backends.")
+			raw, isConfigured := configured[name]
+			if !isConfigured {
+				continue // compiled-in but not configured; skip
+			}
+			delete(configured, name)
+
+			val, err := ctx.LoadModuleByID(string(modInfo.ID), raw)
+			if err != nil {
+				return fmt.Errorf("graphql: loading backend %s: %w", name, err)
+			}
+			b, isBackend := val.(Backend)
+			if !isBackend {
+				return fmt.Errorf("graphql: backend module %s (%T) does not implement Backend", modInfo.ID, val)
 			}
 			m.backends = append(m.backends, b)
 		}
+
+		// Anything left in configured was requested but not compiled into the binary.
+		if len(configured) > 0 {
+			names := make([]string, 0, len(configured))
+			for name := range configured {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			return fmt.Errorf("graphql: no such backend module(s): %s", strings.Join(names, ", "))
+		}
 	} else if m.Backend != "" || m.Database != "" {
-		// Legacy single backend: synthesize a module config and load it.
+		// Legacy single backend shorthand: backend <driver> [<database>]
 		driver := m.Backend
 		if driver == "" {
 			driver = "sqlite"
@@ -259,8 +283,8 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 		if err != nil {
 			return fmt.Errorf("graphql: loading legacy backend %q: %w", driver, err)
 		}
-		b, ok := mod.(Backend)
-		if !ok {
+		b, isBackend := mod.(Backend)
+		if !isBackend {
 			return fmt.Errorf("graphql: backend module %T does not implement Backend", mod)
 		}
 		m.backends = append(m.backends, b)
@@ -292,7 +316,7 @@ func (m *GraphQL) Provision(ctx caddy.Context) error {
 		if len(schemas) == 0 {
 			continue
 		}
-		tables, err := d.Introspect(ctx, b.Anchor(), schemas)
+		tables, err := b.Introspect(ctx, b.Anchor(), schemas)
 		if err != nil {
 			return err
 		}
@@ -560,9 +584,9 @@ func (m *GraphQL) serveSSE(w http.ResponseWriter, schema gql.Schema, req graphQL
 	// Caddy's writer does not implement http.Flusher directly; the response
 	// controller reaches the underlying one.
 	ctrl := http.NewResponseController(w)
-w.Header().Set("Content-Type", "text/event-stream")
-w.Header().Set("Cache-Control", "no-cache")
-w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
 
 	events := gql.Subscribe(gql.Params{
 		Schema:         schema,

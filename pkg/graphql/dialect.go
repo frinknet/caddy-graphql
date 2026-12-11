@@ -1,8 +1,6 @@
 package graphql
 
 import (
-	"context"
-	"database/sql"
 	"strings"
 )
 
@@ -57,11 +55,6 @@ type Dialect interface {
 	// id for engines without RETURNING, or "" when unsupported. MySQL returns
 	// "LAST_INSERT_ID()".
 	LastInsertIDExpr() string
-
-	// Introspect reads the tables, views, columns and foreign keys of the
-	// named schemas through the borrowed pool, keyed by lowercased
-	// "schema.table".
-	Introspect(ctx context.Context, db *sql.DB, schemas []string) (map[string]*Table, error)
 }
 
 // SQLite is the default dialect. The package-level QuoteIdent, QuoteLit and
@@ -98,10 +91,6 @@ func (sqliteDialect) DecodeJSON(v any) ([]byte, bool) {
 	default:
 		return nil, false
 	}
-}
-
-func (sqliteDialect) Introspect(ctx context.Context, db *sql.DB, schemas []string) (map[string]*Table, error) {
-	return introspectSQLite(ctx, db, schemas)
 }
 
 // Postgres serves PostgreSQL. jsonb aggregation returns []byte, placeholders are
@@ -142,10 +131,6 @@ func (pgDialect) DecodeJSON(v any) ([]byte, bool) {
 	}
 }
 
-func (pgDialect) Introspect(ctx context.Context, db *sql.DB, schemas []string) (map[string]*Table, error) {
-	return introspectInformationSchema(ctx, db, schemas, "$", "pg_", "table_schema")
-}
-
 // MySQL serves MySQL and MariaDB. It has no RETURNING, so the insert path reads
 // the row back with LAST_INSERT_ID().
 var MySQL Dialect = mysqlDialect{}
@@ -177,10 +162,6 @@ func (mysqlDialect) DecodeJSON(v any) ([]byte, bool) {
 	default:
 		return nil, false
 	}
-}
-
-func (mysqlDialect) Introspect(ctx context.Context, db *sql.DB, schemas []string) (map[string]*Table, error) {
-	return introspectInformationSchema(ctx, db, schemas, "?", "", "table_schema")
 }
 
 // itoa is a tiny allocation-free integer formatter for placeholder numbers.

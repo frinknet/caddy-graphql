@@ -15,11 +15,10 @@ nothing from any database plugin — the dependency flows DB plugin → caddy-gr
 only. Build Caddy with the plugins you want:
 
 ```sh
-xcaddy build --with github.com/frinknet/caddy-graphql --with github.com/frinknet/caddy-sqlite -tags caddygraphql
+xcaddy build \
+  --with github.com/frinknet/caddy-graphql \
+  --with github.com/frinknet/caddy-sqlite
 ```
-
-The adapter file in each DB plugin is gated behind `//go:build caddygraphql`,
-so a DB plugin builds and runs standalone without caddy-graphql.
 
 ## Cross-database
 

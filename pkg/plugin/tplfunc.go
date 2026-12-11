@@ -149,10 +149,10 @@ func (t *TemplateFuncs) funcGraphql(query string, vars ...any) (any, error) {
 		return nil, err
 	}
 	res := gql.Execute(gql.ExecuteParams{
-		Schema:       schema,
-		AST:          doc,
-		Args:         variableValues,
-		Context:      context.Background(),
+		Schema:  schema,
+		AST:     doc,
+		Args:    variableValues,
+		Context: context.Background(),
 	})
 	if len(res.Errors) > 0 {
 		return nil, res.Errors[0]

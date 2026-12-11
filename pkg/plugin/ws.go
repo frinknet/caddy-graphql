@@ -118,11 +118,11 @@ func (m *GraphQL) runWSOp(schema gql.Schema, ctx context.Context, cancel context
 		}
 	} else {
 		res := gql.Execute(gql.ExecuteParams{
-			Schema:       schema,
-			AST:          doc,
+			Schema:        schema,
+			AST:           doc,
 			OperationName: p.OperationName,
-			Args:         p.Variables,
-			Context:      ctx,
+			Args:          p.Variables,
+			Context:       ctx,
 		})
 		_ = write(map[string]any{"type": "next", "id": id, "payload": res})
 	}
