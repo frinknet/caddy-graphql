@@ -33,6 +33,12 @@ type Runtime interface {
 	Query(ctx context.Context, sqlText string, args []any) ([]map[string]any, error)
 	Write(ctx context.Context, schema, sqlText string, args []any, returnsRows bool) (*BatchResult, error)
 	GenFor(schema string) uint64
+	// Watch returns a channel that is signaled whenever GenFor(schema) changes,
+	// regardless of write source. caddy-graphql uses it to wake subscription
+	// loops instead of polling. The backend must signal on every invalidation,
+	// including writes from direct SQL, bulk imports, cron jobs, and other
+	// clients. Signals may be coalesced; GenFor is the source of truth.
+	Watch(schema string) <-chan struct{}
 }
 
 // Backend is one borrowed database: the dialect its SQL is written in and the
@@ -1665,11 +1671,12 @@ func (e *Engine) subscribeResolver(t *Table, pol *TablePolicy, role string) grap
 				out <- v
 			}
 			last := rt.GenFor(t.Schema)
+			watch := rt.Watch(t.Schema)
 			for {
 				select {
 				case <-p.Context.Done():
 					return
-				case <-timeAfter(pollInterval):
+				case <-watch:
 				}
 				gen := rt.GenFor(t.Schema)
 				if gen == last {

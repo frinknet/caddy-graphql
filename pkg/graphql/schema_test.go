@@ -72,6 +72,12 @@ func (r *testRuntime) Write(ctx context.Context, schema, sqlText string, args []
 
 func (r *testRuntime) GenFor(schema string) uint64 { return r.gen.Load() }
 
+func (r *testRuntime) Watch(schema string) <-chan struct{} {
+	ch := make(chan struct{}, 1)
+	close(ch)
+	return ch
+}
+
 func newTestEngine(t *testing.T, ddl string, exposes []Expose, policies map[string]*TablePolicy) (*Engine, *sql.DB) {
 	t.Helper()
 	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "gql.db"))
